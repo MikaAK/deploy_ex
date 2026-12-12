@@ -45,6 +45,17 @@ mix deploy_ex.load_test.destroy_instance --all --force                # multiple
 
 If more than one runner exists, `destroy_instance` refuses to guess — pass `--instance-id`/`-i` or `--all`.
 
+## Secret Environment Variables
+
+Pass secrets (an API key, say) to the script with `--env-var NAME`, repeatable. The value is read from your local environment, so it never appears on a command line or in output:
+
+```bash
+export CFX_API_KEY=...   # your real key, set locally
+mix deploy_ex.load_test.exec my_app --env-var CFX_API_KEY
+```
+
+The script reads it as `__ENV.CFX_API_KEY`. Values travel to the runner in a mode-0600 file (`/srv/k6/.k6-env`) that is deleted before k6 starts; the local temp file is removed afterward. A missing or empty variable, or a name that is not `[A-Za-z_][A-Za-z0-9_]*`, aborts before anything is sent.
+
 ## Prometheus Remote Write
 
 The Prometheus service template enables `--web.enable-remote-write-receiver`, so k6 pushes metrics straight in. Nodes deployed from an OLDER template may still run a unit without the flag — the push then gets HTTP 404 from `/api/v1/write`; re-run the prometheus setup playbook (or add the flag to the unit and restart) to enable it. By default `mix deploy_ex.load_test.exec` discovers the running prometheus node's private IP by tag and writes to `http://<discovered-ip>:9090/api/v1/write`; if no prometheus node is found, the test runs without metrics export. Override with `--prometheus-url` if your Prometheus runs elsewhere:

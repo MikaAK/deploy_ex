@@ -18,6 +18,7 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
   mix deploy_ex.load_test.exec my_app --target-url http://my-app:4000
   mix deploy_ex.load_test.exec my_app --script custom_test.js
   mix deploy_ex.load_test.exec my_app --prometheus-url http://10.0.101.171:9090
+  mix deploy_ex.load_test.exec my_app --env-var API_KEY --env-var BASE_URL
   ```
 
   ## Options
@@ -26,6 +27,8 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
   - `--prometheus-url` - Prometheus remote write base URL (default: discovered by tag)
   - `--instance-id, -i` - Specific runner instance ID
   - `--pem` - Path to PEM file
+  - `--env-var` - Name of a local env var to pass to k6 (repeatable). Values travel in a
+    0600 file, never on a command line, and are never printed
   - `--quiet, -q` - Suppress output messages
   """
 
@@ -43,7 +46,10 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
         [] -> Mix.raise("App name is required: mix deploy_ex.load_test.exec <app_name>")
       end
 
-      with {:ok, runner} <- resolve_runner(opts),
+      env_var_names = Keyword.get_values(opts, :env_var)
+
+      with {:ok, env_pairs} <- resolve_env_vars(env_var_names),
+           {:ok, runner} <- resolve_runner(opts),
            {:ok, pem_file} <- DeployEx.Terraform.find_pem_file(@terraform_default_path, opts[:pem]),
            {:ok, prometheus_url} <- resolve_prometheus_url(opts) do
         ip = runner.public_ip || runner.ipv6_address
@@ -72,6 +78,7 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
             "  Script:     ", :cyan, script, :reset, "\n",
             "  Prometheus: ", :cyan, prometheus_url || "(disabled)", :reset, "\n",
             "  Target URL: ", :cyan, target_url || "(from script)", :reset, "\n",
+            env_vars_banner_line(env_pairs),
             "\n"
           ])
         end
@@ -79,8 +86,9 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
         with :ok <- preflight_k6(ip, pem_file) do
           command = build_k6_command(script, prometheus_url, target_url)
 
-          case run_k6_via_ssh(ip, pem_file, command) do
+          case run_k6_with_env_file(ip, pem_file, command, env_pairs) do
             :ok -> :ok
+            {:error, %ErrorMessage{} = error} -> Mix.raise(ErrorMessage.to_string(error))
             {:error, reason} -> Mix.raise(reason)
           end
         else
@@ -92,7 +100,8 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
     end
   end
 
-  defp parse_args(args) do
+  @doc false
+  def parse_args(args) do
     OptionParser.parse!(args,
       aliases: [i: :instance_id, q: :quiet],
       switches: [
@@ -101,7 +110,8 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
         prometheus_url: :string,
         instance_id: :string,
         pem: :string,
-        quiet: :boolean
+        quiet: :boolean,
+        env_var: :keep
       ]
     )
   end
@@ -197,7 +207,113 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
   defp env_var_prefix([]), do: ""
   defp env_var_prefix(env_vars), do: "#{Enum.join(env_vars, " ")} "
 
-  defp run_k6_via_ssh(ip, pem_file, command) do
+  @remote_env_path "/srv/k6/.k6-env"
+  @env_var_name_regex ~r/^[A-Za-z_][A-Za-z0-9_]*$/
+
+  @doc false
+  def resolve_env_vars(names, lookup_fn \\ &System.get_env/1) do
+    names
+    |> Enum.uniq()
+    |> Enum.reduce_while({:ok, []}, fn name, {:ok, pairs} ->
+      case resolve_env_var(name, lookup_fn) do
+        {:ok, pair} -> {:cont, {:ok, [pair | pairs]}}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+    |> then(fn
+      {:ok, pairs} -> {:ok, Enum.reverse(pairs)}
+      error -> error
+    end)
+  end
+
+  defp resolve_env_var(name, lookup_fn) do
+    if Regex.match?(@env_var_name_regex, name) do
+      case lookup_fn.(name) do
+        value when is_binary(value) and value !== "" -> {:ok, {name, value}}
+        _ -> {:error, ErrorMessage.bad_request("env var is not set or empty: #{name}", %{name: name})}
+      end
+    else
+      {:error, ErrorMessage.bad_request("invalid env var name: #{inspect(name)}", %{name: name})}
+    end
+  end
+
+  @doc false
+  def render_env_file(pairs) do
+    Enum.map_join(pairs, fn {name, value} -> "#{name}=#{single_quote(value)}\n" end)
+  end
+
+  defp single_quote(value), do: "'" <> escape_single_quotes(value) <> "'"
+
+  defp escape_single_quotes(value), do: String.replace(value, "'", "'\\''")
+
+  # `exec env` because the command may start with VAR=value assignments, which
+  # a bare `exec` would try to run as a program.
+  @doc false
+  def wrap_remote_command(command, []), do: "sudo " <> command
+
+  def wrap_remote_command(command, [_ | _]) do
+    inner =
+      "set -a; . #{@remote_env_path}; set +a; rm -f #{@remote_env_path}; exec env #{command}"
+
+    "sudo sh -c " <> single_quote(inner)
+  end
+
+  # Create empty, restrict, then write: the values never sit in a world-readable file.
+  @doc false
+  def write_env_file(path, content) do
+    with :ok <- File.write(path, ""),
+         :ok <- File.chmod(path, 0o600),
+         :ok <- File.write(path, content) do
+      :ok
+    else
+      {:error, reason} ->
+        {:error, ErrorMessage.internal_server_error("could not write env file", %{reason: reason})}
+    end
+  end
+
+  defp env_vars_banner_line([]), do: []
+
+  defp env_vars_banner_line(env_pairs) do
+    names = Enum.map_join(env_pairs, ", ", fn {name, _value} -> name end)
+    ["  Env vars:   ", :cyan, names, :reset, "\n"]
+  end
+
+  defp run_k6_with_env_file(ip, pem_file, command, []) do
+    run_k6_via_ssh(ip, pem_file, wrap_remote_command(command, []))
+  end
+
+  defp run_k6_with_env_file(ip, pem_file, command, env_pairs) do
+    local_path = Path.join(System.tmp_dir!(), "k6-env-#{System.unique_integer([:positive])}")
+    names = Enum.map(env_pairs, fn {name, _value} -> name end)
+
+    try do
+      with :ok <- write_env_file(local_path, render_env_file(env_pairs)),
+           :ok <- scp_env_file(local_path, ip, pem_file) do
+        run_k6_via_ssh(ip, pem_file, wrap_remote_command(command, names))
+      end
+    after
+      File.rm(local_path)
+    end
+  end
+
+  # scp shell-out — same dev-tooling exemption as run_ssh_command. Output is dropped
+  # from the error: it is not needed and must never risk echoing file content.
+  defp scp_env_file(local_path, ip, pem_file) do
+    abs_pem = Path.expand(pem_file)
+
+    case System.cmd("scp", [
+      "-i", abs_pem,
+      "-o", "StrictHostKeyChecking=no",
+      "-o", "UserKnownHostsFile=/dev/null",
+      local_path,
+      "admin@#{ip}:#{@remote_env_path}"
+    ], stderr_to_stdout: true) do
+      {_output, 0} -> :ok
+      {_output, code} -> {:error, ErrorMessage.failed_dependency("scp of env file failed", %{exit_code: code})}
+    end
+  end
+
+  defp run_k6_via_ssh(ip, pem_file, remote_command) do
     abs_pem = Path.expand(pem_file)
 
     port = Port.open({:spawn_executable, System.find_executable("ssh")}, [
@@ -209,7 +325,7 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
         "-o", "StrictHostKeyChecking=no",
         "-o", "UserKnownHostsFile=/dev/null",
         "admin@#{ip}",
-        "sudo #{command}"
+        remote_command
       ]
     ])
 

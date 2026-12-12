@@ -29,7 +29,13 @@ defmodule DeployExHelpers do
   def kebab_project_name, do: String.replace(underscored_project_name(), "_", "-")
   def title_case_project_name, do: DeployEx.Utils.upper_title_case(underscored_project_name())
 
-  def check_valid_project, do: DeployEx.ProjectContext.check_valid_project()
+  # Mix prunes OTP code paths at boot; on a cold build :xmerl (needed by ExAws.S3 XML
+  # parsing) is pruned before deploy_ex's .app exists, so re-add it.
+  def check_valid_project do
+    with :ok <- DeployEx.ProjectContext.check_valid_project() do
+      Mix.ensure_application!(:xmerl)
+    end
+  end
 
   def priv_folder(priv_subdirectory) do
     priv_path = :deploy_ex |> :code.priv_dir() |> Path.join(priv_subdirectory)
