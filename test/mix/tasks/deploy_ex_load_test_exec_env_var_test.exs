@@ -49,6 +49,12 @@ defmodule Mix.Tasks.DeployEx.LoadTest.ExecEnvVarTest do
       assert {:ok, [{"A", "1"}]} = Exec.resolve_env_vars(["A", "A"], lookup(%{"A" => "1"}))
     end
 
+    test "never echoes a KEY=value typo in message or details" do
+      assert {:error, error} = Exec.resolve_env_vars(["CFX_API_KEY=sekret"], lookup(%{}))
+      refute ErrorMessage.to_string(error) =~ "sekret"
+      refute inspect(error) =~ "sekret"
+    end
+
     test "never echoes the value in an error" do
       assert {:error, error} = Exec.resolve_env_vars(["A B"], lookup(%{"A B" => "sekret"}))
       refute inspect(error) =~ "sekret"
@@ -125,17 +131,45 @@ defmodule Mix.Tasks.DeployEx.LoadTest.ExecEnvVarTest do
     end
   end
 
-  describe "write_env_file/2" do
-    test "writes content with mode 0600" do
-      path = Path.join(scratch_dir(), "env")
-      assert Exec.write_env_file(path, "A='1'\n") === :ok
-      assert File.read!(path) === "A='1'\n"
-      assert Bitwise.band(File.stat!(path).mode, 0o777) === 0o600
+  describe "with_env_file/2" do
+    test "file exists with mode 0600 and content inside copy_fn" do
+      test_pid = self()
+
+      assert :ok =
+               Exec.with_env_file("A='1'\n", fn path ->
+                 send(test_pid, {:seen, path, File.read!(path), Bitwise.band(File.stat!(path).mode, 0o777)})
+                 :ok
+               end)
+
+      assert_received {:seen, path, "A='1'\n", 0o600}
+      refute File.exists?(path)
     end
 
-    test "returns an ErrorMessage when the path is unwritable" do
-      path = Path.join([scratch_dir(), "missing_dir", "env"])
-      assert {:error, %ErrorMessage{}} = Exec.write_env_file(path, "x")
+    test "file is gone after an error return" do
+      test_pid = self()
+
+      assert {:error, :boom} =
+               Exec.with_env_file("x", fn path ->
+                 send(test_pid, {:path, path})
+                 {:error, :boom}
+               end)
+
+      assert_received {:path, path}
+      refute File.exists?(path)
+    end
+
+    test "file is gone when copy_fn raises" do
+      test_pid = self()
+
+      assert_raise RuntimeError, fn ->
+        Exec.with_env_file("x", fn path ->
+          send(test_pid, {:path, path})
+          raise "boom"
+        end)
+      end
+
+      assert_received {:path, path}
+      refute File.exists?(path)
     end
   end
 end

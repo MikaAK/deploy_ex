@@ -233,7 +233,7 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
         _ -> {:error, ErrorMessage.bad_request("env var is not set or empty: #{name}", %{name: name})}
       end
     else
-      {:error, ErrorMessage.bad_request("invalid env var name: #{inspect(name)}", %{name: name})}
+      {:error, ErrorMessage.bad_request("invalid env var name: pass the NAME only, not NAME=value", %{})}
     end
   end
 
@@ -258,16 +258,24 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
     "sudo sh -c " <> single_quote(inner)
   end
 
-  # Create empty, restrict, then write: the values never sit in a world-readable file.
+  # Exclusive create, chmod 0600, then write: values never sit in a readable file.
+  # The file is removed as soon as copy_fn returns, so a later Ctrl-C cannot leave it.
   @doc false
-  def write_env_file(path, content) do
-    with :ok <- File.write(path, ""),
-         :ok <- File.chmod(path, 0o600),
-         :ok <- File.write(path, content) do
-      :ok
-    else
-      {:error, reason} ->
-        {:error, ErrorMessage.internal_server_error("could not write env file", %{reason: reason})}
+  def with_env_file(content, copy_fn) do
+    path = Path.join(System.tmp_dir!(), "k6-env-#{System.unique_integer([:positive])}")
+
+    try do
+      with {:ok, io} <- File.open(path, [:write, :exclusive]),
+           :ok <- File.chmod(path, 0o600),
+           :ok <- IO.write(io, content),
+           :ok <- File.close(io) do
+        copy_fn.(path)
+      else
+        {:error, reason} ->
+          {:error, ErrorMessage.internal_server_error("could not write env file", %{reason: reason})}
+      end
+    after
+      File.rm(path)
     end
   end
 
@@ -283,16 +291,10 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
   end
 
   defp run_k6_with_env_file(ip, pem_file, command, env_pairs) do
-    local_path = Path.join(System.tmp_dir!(), "k6-env-#{System.unique_integer([:positive])}")
     names = Enum.map(env_pairs, fn {name, _value} -> name end)
 
-    try do
-      with :ok <- write_env_file(local_path, render_env_file(env_pairs)),
-           :ok <- scp_env_file(local_path, ip, pem_file) do
-        run_k6_via_ssh(ip, pem_file, wrap_remote_command(command, names))
-      end
-    after
-      File.rm(local_path)
+    with :ok <- with_env_file(render_env_file(env_pairs), &scp_env_file(&1, ip, pem_file)) do
+      run_k6_via_ssh(ip, pem_file, wrap_remote_command(command, names))
     end
   end
 
