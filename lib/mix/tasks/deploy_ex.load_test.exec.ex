@@ -208,7 +208,7 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
   defp env_var_prefix(env_vars), do: "#{Enum.join(env_vars, " ")} "
 
   @remote_env_path "/srv/k6/.k6-env"
-  @env_var_name_regex ~r/^[A-Za-z_][A-Za-z0-9_]*$/
+  @env_var_name_regex ~r/^[A-Za-z_][A-Za-z0-9_]*\z/
 
   @doc false
   def resolve_env_vars(names, lookup_fn \\ &System.get_env/1) do
@@ -262,22 +262,28 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
   # The file is removed as soon as copy_fn returns, so a later Ctrl-C cannot leave it.
   @doc false
   def with_env_file(content, copy_fn) do
-    path = Path.join(System.tmp_dir!(), "k6-env-#{System.unique_integer([:positive])}")
+    path = Path.join(System.tmp_dir!(), "k6-env-#{Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)}")
 
-    try do
-      with {:ok, io} <- File.open(path, [:write, :exclusive]),
-           :ok <- File.chmod(path, 0o600),
-           :ok <- IO.write(io, content),
-           :ok <- File.close(io) do
-        copy_fn.(path)
-      else
-        {:error, reason} ->
-          {:error, ErrorMessage.internal_server_error("could not write env file", %{reason: reason})}
-      end
-    after
-      File.rm(path)
+    case File.open(path, [:write, :exclusive]) do
+      {:ok, io} -> write_and_copy(io, path, content, copy_fn)
+      {:error, reason} -> {:error, env_file_error(reason)}
     end
   end
+
+  # Only reached once this call created the file, so the rm never hits someone else's.
+  defp write_and_copy(io, path, content, copy_fn) do
+    with :ok <- File.chmod(path, 0o600),
+         :ok <- IO.binwrite(io, content),
+         :ok <- File.close(io) do
+      copy_fn.(path)
+    else
+      {:error, reason} -> {:error, env_file_error(reason)}
+    end
+  after
+    File.rm(path)
+  end
+
+  defp env_file_error(reason), do: ErrorMessage.internal_server_error("could not write env file", %{reason: reason})
 
   defp env_vars_banner_line([]), do: []
 

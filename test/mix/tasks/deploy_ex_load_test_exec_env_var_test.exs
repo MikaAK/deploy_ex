@@ -33,6 +33,10 @@ defmodule Mix.Tasks.DeployEx.LoadTest.ExecEnvVarTest do
       end
     end
 
+    test "rejects a name with a trailing newline" do
+      assert {:error, %ErrorMessage{}} = Exec.resolve_env_vars(["FOO\n"], lookup(%{"FOO\n" => "x"}))
+    end
+
     test "rejects a missing var, naming the NAME only" do
       assert {:error, %ErrorMessage{} = error} =
                Exec.resolve_env_vars(["MISSING_ONE"], lookup(%{}))
@@ -132,6 +136,34 @@ defmodule Mix.Tasks.DeployEx.LoadTest.ExecEnvVarTest do
   end
 
   describe "with_env_file/2" do
+    test "UTF-8 content arrives byte for byte" do
+      for content <- ["café", "key✓"] do
+        test_pid = self()
+
+        assert :ok =
+                 Exec.with_env_file(content, fn path ->
+                   send(test_pid, {:bytes, File.read!(path)})
+                   :ok
+                 end)
+
+        assert_received {:bytes, bytes}
+        assert bytes === content
+      end
+    end
+
+    test "each call uses a different, random-named path" do
+      test_pid = self()
+      copy_fn = fn path -> send(test_pid, {:path, path}) && :ok end
+
+      assert :ok = Exec.with_env_file("x", copy_fn)
+      assert :ok = Exec.with_env_file("x", copy_fn)
+
+      assert_received {:path, first}
+      assert_received {:path, second}
+      assert first !== second
+      refute Regex.match?(~r/k6-env-\d{1,6}\z/, first)
+    end
+
     test "file exists with mode 0600 and content inside copy_fn" do
       test_pid = self()
 
