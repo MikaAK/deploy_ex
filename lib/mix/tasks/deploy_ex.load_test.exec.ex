@@ -18,6 +18,7 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
   mix deploy_ex.load_test.exec my_app --target-url http://my-app:4000
   mix deploy_ex.load_test.exec my_app --script custom_test.js
   mix deploy_ex.load_test.exec my_app --prometheus-url http://10.0.101.171:9090
+  mix deploy_ex.load_test.exec my_app --env-var API_KEY --env-var BASE_URL
   ```
 
   ## Options
@@ -26,6 +27,8 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
   - `--prometheus-url` - Prometheus remote write base URL (default: discovered by tag)
   - `--instance-id, -i` - Specific runner instance ID
   - `--pem` - Path to PEM file
+  - `--env-var` - Name of a local env var to pass to k6 (repeatable). Values travel over
+    the ssh connection's stdin, never touch disk or a command line, and are never printed
   - `--quiet, -q` - Suppress output messages
   """
 
@@ -43,7 +46,10 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
         [] -> Mix.raise("App name is required: mix deploy_ex.load_test.exec <app_name>")
       end
 
-      with {:ok, runner} <- resolve_runner(opts),
+      env_var_names = Keyword.get_values(opts, :env_var)
+
+      with {:ok, env_pairs} <- resolve_env_vars(env_var_names),
+           {:ok, runner} <- resolve_runner(opts),
            {:ok, pem_file} <- DeployEx.Terraform.find_pem_file(@terraform_default_path, opts[:pem]),
            {:ok, prometheus_url} <- resolve_prometheus_url(opts) do
         ip = runner.public_ip || runner.ipv6_address
@@ -72,6 +78,7 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
             "  Script:     ", :cyan, script, :reset, "\n",
             "  Prometheus: ", :cyan, prometheus_url || "(disabled)", :reset, "\n",
             "  Target URL: ", :cyan, target_url || "(from script)", :reset, "\n",
+            env_vars_banner_line(env_pairs),
             "\n"
           ])
         end
@@ -79,8 +86,9 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
         with :ok <- preflight_k6(ip, pem_file) do
           command = build_k6_command(script, prometheus_url, target_url)
 
-          case run_k6_via_ssh(ip, pem_file, command) do
+          case run_k6_with_env_file(ip, pem_file, command, env_pairs) do
             :ok -> :ok
+            {:error, %ErrorMessage{} = error} -> Mix.raise(ErrorMessage.to_string(error))
             {:error, reason} -> Mix.raise(reason)
           end
         else
@@ -92,7 +100,8 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
     end
   end
 
-  defp parse_args(args) do
+  @doc false
+  def parse_args(args) do
     OptionParser.parse!(args,
       aliases: [i: :instance_id, q: :quiet],
       switches: [
@@ -101,7 +110,8 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
         prometheus_url: :string,
         instance_id: :string,
         pem: :string,
-        quiet: :boolean
+        quiet: :boolean,
+        env_var: :keep
       ]
     )
   end
@@ -182,11 +192,16 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
     |> maybe_add_env_var("TARGET_URL", target_url)
     |> maybe_add_env_var("K6_PROMETHEUS_RW_SERVER_URL", prometheus_write_url(prometheus_url))
 
-    "#{env_var_prefix(env_vars)}k6 run#{prometheus_flag(prometheus_url)} /srv/k6/scripts/#{script}"
+    "#{env_var_prefix(env_vars)}k6 run#{prometheus_flag(prometheus_url)} #{shell_quote_if_unsafe("/srv/k6/scripts/#{script}")}"
+  end
+
+  # shlex.quote rule: quote only when a character outside the safe set is present.
+  defp shell_quote_if_unsafe(value) do
+    if Regex.match?(~r{\A[A-Za-z0-9_@%+=:,./-]+\z}, value), do: value, else: single_quote(value)
   end
 
   defp maybe_add_env_var(env_vars, _name, nil), do: env_vars
-  defp maybe_add_env_var(env_vars, name, value), do: env_vars ++ ["#{name}=#{value}"]
+  defp maybe_add_env_var(env_vars, name, value), do: env_vars ++ ["#{name}=#{shell_quote_if_unsafe(value)}"]
 
   defp prometheus_write_url(nil), do: nil
   defp prometheus_write_url(prometheus_url), do: "#{prometheus_url}/api/v1/write"
@@ -197,23 +212,101 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
   defp env_var_prefix([]), do: ""
   defp env_var_prefix(env_vars), do: "#{Enum.join(env_vars, " ")} "
 
-  defp run_k6_via_ssh(ip, pem_file, command) do
-    abs_pem = Path.expand(pem_file)
+  @env_var_name_regex ~r/^[A-Za-z_][A-Za-z0-9_]*\z/
 
-    port = Port.open({:spawn_executable, System.find_executable("ssh")}, [
+  @doc false
+  def resolve_env_vars(names, lookup_fn \\ &System.get_env/1) do
+    names
+    |> Enum.uniq()
+    |> Enum.reduce_while({:ok, []}, fn name, {:ok, pairs} ->
+      case resolve_env_var(name, lookup_fn) do
+        {:ok, pair} -> {:cont, {:ok, [pair | pairs]}}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+    |> then(fn
+      {:ok, pairs} -> {:ok, Enum.reverse(pairs)}
+      error -> error
+    end)
+  end
+
+  defp resolve_env_var(name, lookup_fn) do
+    if Regex.match?(@env_var_name_regex, name) do
+      case lookup_fn.(name) do
+        value when is_binary(value) and value !== "" -> {:ok, {name, value}}
+        _ -> {:error, ErrorMessage.bad_request("env var is not set or empty: #{name}", %{name: name})}
+      end
+    else
+      {:error, ErrorMessage.bad_request("invalid env var name: pass the NAME only, not NAME=value", %{})}
+    end
+  end
+
+  @doc false
+  def render_env_file(pairs) do
+    Enum.map_join(pairs, fn {name, value} -> "#{name}=#{single_quote(value)}\n" end)
+  end
+
+  defp single_quote(value), do: "'" <> escape_single_quotes(value) <> "'"
+
+  defp escape_single_quotes(value), do: String.replace(value, "'", "'\\''")
+
+  @doc false
+  def encode_env_line(pairs), do: Base.encode64(render_env_file(pairs)) <> "\n"
+
+  # Reads one base64 line from stdin, so values never reach an argv or a file.
+  # `exec env` because the command may start with VAR=value assignments, which
+  # a bare `exec` would try to run as a program.
+  @doc false
+  def wrap_remote_command(command, []), do: "sudo " <> command
+
+  def wrap_remote_command(command, [_ | _]) do
+    inner =
+      "IFS= read -r encoded || exit 1; decoded=\"$(printf %s \"$encoded\" | base64 -d)\" || exit 1; " <>
+        "set -a; eval \"$decoded\"; set +a; unset encoded decoded; exec env #{command}"
+
+    "sudo sh -c " <> single_quote(inner)
+  end
+
+  defp env_vars_banner_line([]), do: []
+
+  defp env_vars_banner_line(env_pairs) do
+    names = Enum.map_join(env_pairs, ", ", fn {name, _value} -> name end)
+    ["  Env vars:   ", :cyan, names, :reset, "\n"]
+  end
+
+  defp run_k6_with_env_file(ip, pem_file, command, env_pairs) do
+    names = Enum.map(env_pairs, fn {name, _value} -> name end)
+    stdin_line = if env_pairs === [], do: nil, else: encode_env_line(env_pairs)
+
+    stream_command("ssh", [
+      "-i", Path.expand(pem_file),
+      "-o", "StrictHostKeyChecking=no",
+      "-o", "UserKnownHostsFile=/dev/null",
+      "admin@#{ip}",
+      wrap_remote_command(command, names)
+    ], stdin_line)
+  end
+
+  @doc false
+  def stream_command(executable, args, stdin_line) do
+    port = Port.open({:spawn_executable, System.find_executable(executable)}, [
       :binary,
       :exit_status,
       :stderr_to_stdout,
-      args: [
-        "-i", abs_pem,
-        "-o", "StrictHostKeyChecking=no",
-        "-o", "UserKnownHostsFile=/dev/null",
-        "admin@#{ip}",
-        "sudo #{command}"
-      ]
+      args: args
     ])
 
+    write_stdin(port, stdin_line)
     stream_output(port)
+  end
+
+  defp write_stdin(_port, nil), do: :ok
+
+  # A child that exited already closed the port; its exit status is read next.
+  defp write_stdin(port, line) do
+    Port.command(port, line)
+  rescue
+    ArgumentError -> :ok
   end
 
   @idle_timeout_ms :timer.minutes(5)

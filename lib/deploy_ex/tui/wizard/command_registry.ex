@@ -960,6 +960,9 @@ defmodule DeployEx.TUI.Wizard.CommandRegistry do
         input(:prometheus_url, "Prometheus URL", :string),
         input(:instance_id, "Instance ID", :string),
         input(:pem, "PEM file", :string),
+        input(:env_var, "Env var name", :string,
+          description: "Name of a local env var to pass to k6 (the name, not the value)"
+        ),
         input(:quiet, "Quiet", :boolean)
       ]
     },
