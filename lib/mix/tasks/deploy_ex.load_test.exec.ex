@@ -27,8 +27,8 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
   - `--prometheus-url` - Prometheus remote write base URL (default: discovered by tag)
   - `--instance-id, -i` - Specific runner instance ID
   - `--pem` - Path to PEM file
-  - `--env-var` - Name of a local env var to pass to k6 (repeatable). Values travel in a
-    0600 file, never on a command line, and are never printed
+  - `--env-var` - Name of a local env var to pass to k6 (repeatable). Values travel over
+    the ssh connection's stdin, never touch disk or a command line, and are never printed
   - `--quiet, -q` - Suppress output messages
   """
 
@@ -192,11 +192,16 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
     |> maybe_add_env_var("TARGET_URL", target_url)
     |> maybe_add_env_var("K6_PROMETHEUS_RW_SERVER_URL", prometheus_write_url(prometheus_url))
 
-    "#{env_var_prefix(env_vars)}k6 run#{prometheus_flag(prometheus_url)} /srv/k6/scripts/#{script}"
+    "#{env_var_prefix(env_vars)}k6 run#{prometheus_flag(prometheus_url)} #{shell_quote_if_unsafe("/srv/k6/scripts/#{script}")}"
+  end
+
+  # shlex.quote rule: quote only when a character outside the safe set is present.
+  defp shell_quote_if_unsafe(value) do
+    if Regex.match?(~r{\A[A-Za-z0-9_@%+=:,./-]+\z}, value), do: value, else: single_quote(value)
   end
 
   defp maybe_add_env_var(env_vars, _name, nil), do: env_vars
-  defp maybe_add_env_var(env_vars, name, value), do: env_vars ++ ["#{name}=#{value}"]
+  defp maybe_add_env_var(env_vars, name, value), do: env_vars ++ ["#{name}=#{shell_quote_if_unsafe(value)}"]
 
   defp prometheus_write_url(nil), do: nil
   defp prometheus_write_url(prometheus_url), do: "#{prometheus_url}/api/v1/write"
@@ -207,7 +212,6 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
   defp env_var_prefix([]), do: ""
   defp env_var_prefix(env_vars), do: "#{Enum.join(env_vars, " ")} "
 
-  @remote_env_path "/srv/k6/.k6-env"
   @env_var_name_regex ~r/^[A-Za-z_][A-Za-z0-9_]*\z/
 
   @doc false
@@ -246,6 +250,10 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
 
   defp escape_single_quotes(value), do: String.replace(value, "'", "'\\''")
 
+  @doc false
+  def encode_env_line(pairs), do: Base.encode64(render_env_file(pairs)) <> "\n"
+
+  # Reads one base64 line from stdin, so values never reach an argv or a file.
   # `exec env` because the command may start with VAR=value assignments, which
   # a bare `exec` would try to run as a program.
   @doc false
@@ -253,37 +261,11 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
 
   def wrap_remote_command(command, [_ | _]) do
     inner =
-      "set -a; . #{@remote_env_path}; set +a; rm -f #{@remote_env_path}; exec env #{command}"
+      "IFS= read -r encoded || exit 1; decoded=\"$(printf %s \"$encoded\" | base64 -d)\" || exit 1; " <>
+        "set -a; eval \"$decoded\"; set +a; unset encoded decoded; exec env #{command}"
 
     "sudo sh -c " <> single_quote(inner)
   end
-
-  # Exclusive create, chmod 0600, then write: values never sit in a readable file.
-  # The file is removed as soon as copy_fn returns, so a later Ctrl-C cannot leave it.
-  @doc false
-  def with_env_file(content, copy_fn) do
-    path = Path.join(System.tmp_dir!(), "k6-env-#{Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)}")
-
-    case File.open(path, [:write, :exclusive]) do
-      {:ok, io} -> write_and_copy(io, path, content, copy_fn)
-      {:error, reason} -> {:error, env_file_error(reason)}
-    end
-  end
-
-  # Only reached once this call created the file, so the rm never hits someone else's.
-  defp write_and_copy(io, path, content, copy_fn) do
-    with :ok <- File.chmod(path, 0o600),
-         :ok <- IO.binwrite(io, content),
-         :ok <- File.close(io) do
-      copy_fn.(path)
-    else
-      {:error, reason} -> {:error, env_file_error(reason)}
-    end
-  after
-    File.rm(path)
-  end
-
-  defp env_file_error(reason), do: ErrorMessage.internal_server_error("could not write env file", %{reason: reason})
 
   defp env_vars_banner_line([]), do: []
 
@@ -292,52 +274,39 @@ defmodule Mix.Tasks.DeployEx.LoadTest.Exec do
     ["  Env vars:   ", :cyan, names, :reset, "\n"]
   end
 
-  defp run_k6_with_env_file(ip, pem_file, command, []) do
-    run_k6_via_ssh(ip, pem_file, wrap_remote_command(command, []))
-  end
-
   defp run_k6_with_env_file(ip, pem_file, command, env_pairs) do
     names = Enum.map(env_pairs, fn {name, _value} -> name end)
+    stdin_line = if env_pairs === [], do: nil, else: encode_env_line(env_pairs)
 
-    with :ok <- with_env_file(render_env_file(env_pairs), &scp_env_file(&1, ip, pem_file)) do
-      run_k6_via_ssh(ip, pem_file, wrap_remote_command(command, names))
-    end
-  end
-
-  # scp shell-out — same dev-tooling exemption as run_ssh_command. Output is dropped
-  # from the error: it is not needed and must never risk echoing file content.
-  defp scp_env_file(local_path, ip, pem_file) do
-    abs_pem = Path.expand(pem_file)
-
-    case System.cmd("scp", [
-      "-i", abs_pem,
+    stream_command("ssh", [
+      "-i", Path.expand(pem_file),
       "-o", "StrictHostKeyChecking=no",
       "-o", "UserKnownHostsFile=/dev/null",
-      local_path,
-      "admin@#{ip}:#{@remote_env_path}"
-    ], stderr_to_stdout: true) do
-      {_output, 0} -> :ok
-      {_output, code} -> {:error, ErrorMessage.failed_dependency("scp of env file failed", %{exit_code: code})}
-    end
+      "admin@#{ip}",
+      wrap_remote_command(command, names)
+    ], stdin_line)
   end
 
-  defp run_k6_via_ssh(ip, pem_file, remote_command) do
-    abs_pem = Path.expand(pem_file)
-
-    port = Port.open({:spawn_executable, System.find_executable("ssh")}, [
+  @doc false
+  def stream_command(executable, args, stdin_line) do
+    port = Port.open({:spawn_executable, System.find_executable(executable)}, [
       :binary,
       :exit_status,
       :stderr_to_stdout,
-      args: [
-        "-i", abs_pem,
-        "-o", "StrictHostKeyChecking=no",
-        "-o", "UserKnownHostsFile=/dev/null",
-        "admin@#{ip}",
-        remote_command
-      ]
+      args: args
     ])
 
+    write_stdin(port, stdin_line)
     stream_output(port)
+  end
+
+  defp write_stdin(_port, nil), do: :ok
+
+  # A child that exited already closed the port; its exit status is read next.
+  defp write_stdin(port, line) do
+    Port.command(port, line)
+  rescue
+    ArgumentError -> :ok
   end
 
   @idle_timeout_ms :timer.minutes(5)

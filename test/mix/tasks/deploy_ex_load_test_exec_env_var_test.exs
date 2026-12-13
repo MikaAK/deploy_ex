@@ -20,10 +20,25 @@ defmodule Mix.Tasks.DeployEx.LoadTest.ExecEnvVarTest do
     File.chmod!(path, 0o755)
   end
 
-  defp run_wrapped(wrapped, dir, env_path) do
+  # Feeds the wrapped command (sudo stripped) the stdin line, like ssh would.
+  defp run_wrapped(wrapped, dir, stdin_content) do
     "sudo " <> rest = wrapped
-    rest = String.replace(rest, "/srv/k6/.k6-env", env_path)
-    System.cmd("sh", ["-c", rest], env: [{"PATH", dir <> ":" <> System.get_env("PATH")}])
+    stdin_file = Path.join(dir, "stdin")
+    File.write!(stdin_file, stdin_content)
+
+    System.cmd("sh", ["-c", "exec < \"$1\"; " <> rest, "sh", stdin_file],
+      env: [{"PATH", dir <> ":" <> System.get_env("PATH")}]
+    )
+  end
+
+  defp stub_k6_printing_everything(dir) do
+    write_stub_k6(dir, """
+    echo "RAN"
+    echo "TU=$TARGET_URL"
+    echo "PR=$K6_PROMETHEUS_RW_SERVER_URL"
+    echo "NAME=$NAME"
+    for arg in "$@"; do echo "ARG=$arg"; done
+    """)
   end
 
   describe "resolve_env_vars/2" do
@@ -84,46 +99,123 @@ defmodule Mix.Tasks.DeployEx.LoadTest.ExecEnvVarTest do
       assert Exec.wrap_remote_command(command, []) === "sudo " <> command
     end
 
-    test "names produce a wrapper without any value" do
+    test "names produce a wrapper without any value, plain or base64" do
+      pairs = [{"NAME", @hostile_value}]
       wrapped = Exec.wrap_remote_command("k6 run /x.js", ["NAME"])
       assert wrapped =~ "sudo sh -c '"
       assert wrapped =~ "exec env k6 run /x.js"
       refute wrapped =~ @hostile_value
+      refute wrapped =~ Base.encode64(Exec.render_env_file(pairs))
     end
 
-    test "real sh: prefixes, env-file values and a quoted arg reach k6; file removed" do
+    test "real sh: prefixes, quoted arg and hostile values arrive unchanged" do
+      for value <- [@hostile_value, "café ✓ it's", "a&b;c $(x)"] do
+        dir = scratch_dir()
+        stub_k6_printing_everything(dir)
+        command = "TARGET_URL=http://a:1 K6_PROMETHEUS_RW_SERVER_URL=http://p:2 k6 run '/a b.js'"
+        line = Exec.encode_env_line([{"NAME", value}])
+
+        {output, status} = command |> Exec.wrap_remote_command(["NAME"]) |> run_wrapped(dir, line)
+
+        assert status === 0
+        assert output =~ "TU=http://a:1\n"
+        assert output =~ "PR=http://p:2\n"
+        assert output =~ "NAME=#{value}\n"
+        assert output =~ "ARG=/a b.js\n"
+      end
+    end
+
+    test "real sh: build_k6_command with a spaced script path and & ; in the target URL" do
       dir = scratch_dir()
-      env_path = Path.join(dir, "k6-env")
-      File.write!(env_path, Exec.render_env_file([{"NAME", @hostile_value}]))
+      stub_k6_printing_everything(dir)
+      command = Exec.build_k6_command("my script.js", "http://10.0.0.1:9090", "http://a/?x=1&y=2;z")
+      line = Exec.encode_env_line([{"NAME", "sekret-value"}])
 
-      write_stub_k6(dir, """
-      echo "TU=$TARGET_URL"
-      echo "PR=$K6_PROMETHEUS_RW_SERVER_URL"
-      echo "NAME=$NAME"
-      for arg in "$@"; do echo "ARG=$arg"; done
-      """)
-
-      command = "TARGET_URL=http://a:1 K6_PROMETHEUS_RW_SERVER_URL=http://p:2 k6 run '/a b.js'"
-      {output, status} = command |> Exec.wrap_remote_command(["NAME"]) |> run_wrapped(dir, env_path)
+      {output, status} = command |> Exec.wrap_remote_command(["NAME"]) |> run_wrapped(dir, line)
 
       assert status === 0
-      assert output =~ "TU=http://a:1\n"
-      assert output =~ "PR=http://p:2\n"
-      assert output =~ "NAME=#{@hostile_value}\n"
-      assert output =~ "ARG=/a b.js\n"
-      refute File.exists?(env_path)
+      assert output =~ "TU=http://a/?x=1&y=2;z\n"
+      assert output =~ "PR=http://10.0.0.1:9090/api/v1/write\n"
+      assert output =~ "ARG=/srv/k6/scripts/my script.js\n"
+      assert output =~ "NAME=sekret-value\n"
     end
 
-    test "real sh: command without env prefix" do
+    test "real sh: secret is not printed when the target URL holds &" do
       dir = scratch_dir()
-      env_path = Path.join(dir, "k6-env")
-      File.write!(env_path, Exec.render_env_file([{"NAME", "v"}]))
-      write_stub_k6(dir, "echo \"NAME=$NAME $*\"\n")
+      write_stub_k6(dir, "echo \"TU=$TARGET_URL\"\n")
+      command = Exec.build_k6_command("x.js", nil, "http://a/?x=1&y=2;z")
+      line = Exec.encode_env_line([{"CFX_API_KEY", "sekret-value"}])
 
-      assert {"NAME=v run /x.js\n", 0} =
-               "k6 run /x.js" |> Exec.wrap_remote_command(["NAME"]) |> run_wrapped(dir, env_path)
+      {output, 0} = command |> Exec.wrap_remote_command(["CFX_API_KEY"]) |> run_wrapped(dir, line)
 
-      refute File.exists?(env_path)
+      assert output === "TU=http://a/?x=1&y=2;z\n"
+      refute output =~ "sekret-value"
+    end
+
+    test "real sh: empty stdin and a non-base64 line exit non-zero without running k6" do
+      for stdin <- ["", "!!!not base64!!!\n"] do
+        dir = scratch_dir()
+        stub_k6_printing_everything(dir)
+
+        {output, status} = "k6 run /x.js" |> Exec.wrap_remote_command(["NAME"]) |> run_wrapped(dir, stdin)
+
+        assert status !== 0
+        refute output =~ "RAN"
+      end
+    end
+  end
+
+  describe "encode_env_line/1" do
+    test "is one base64 line ending in a newline that decodes to the env file" do
+      pairs = [{"A", "it's"}, {"B", "line\nbreak"}]
+      line = Exec.encode_env_line(pairs)
+
+      assert String.ends_with?(line, "\n")
+      assert length(String.split(line, "\n", trim: true)) === 1
+      assert line |> String.trim() |> Base.decode64!() === Exec.render_env_file(pairs)
+    end
+  end
+
+  describe "stream_command/3" do
+    test "the stdin line reaches the child and the exit code comes back" do
+      output =
+        ExUnit.CaptureIO.capture_io(fn ->
+          assert {:error, "k6 test exited with code 4"} =
+                   Exec.stream_command("sh", ["-c", "read -r line; echo got:$line; exit 4"], "hello\n")
+        end)
+
+      assert output =~ "got:hello"
+    end
+
+    test "returns :ok on exit 0" do
+      ExUnit.CaptureIO.capture_io(fn ->
+        assert :ok = Exec.stream_command("sh", ["-c", "read -r line; exit 0"], "x\n")
+      end)
+    end
+
+    test "child that exits without reading gives an error, no crash, no secret" do
+      ExUnit.CaptureIO.capture_io(fn ->
+        assert {:error, message} = Exec.stream_command("sh", ["-c", "exit 3"], "sekret-line\n")
+        refute inspect(message) =~ "sekret-line"
+      end)
+    end
+
+    test "no stdin line runs the child as before" do
+      ExUnit.CaptureIO.capture_io(fn ->
+        assert :ok = Exec.stream_command("sh", ["-c", "exit 0"], nil)
+      end)
+    end
+  end
+
+  describe "build_k6_command/3 quoting" do
+    test "safe values stay byte-identical" do
+      assert Exec.build_k6_command("load_test.js", "http://10.0.101.171:9090", "http://app:4000") ===
+               "TARGET_URL=http://app:4000 K6_PROMETHEUS_RW_SERVER_URL=http://10.0.101.171:9090/api/v1/write k6 run -o experimental-prometheus-rw /srv/k6/scripts/load_test.js"
+    end
+
+    test "unsafe values are single-quoted" do
+      command = Exec.build_k6_command("a b.js", nil, "http://a/?x=1&y=2")
+      assert command === "TARGET_URL='http://a/?x=1&y=2' k6 run '/srv/k6/scripts/a b.js'"
     end
   end
 
@@ -132,76 +224,6 @@ defmodule Mix.Tasks.DeployEx.LoadTest.ExecEnvVarTest do
       {opts, extra} = Exec.parse_args(["app", "--env-var", "A", "--env-var", "B"])
       assert Keyword.get_values(opts, :env_var) === ["A", "B"]
       assert extra === ["app"]
-    end
-  end
-
-  describe "with_env_file/2" do
-    test "UTF-8 content arrives byte for byte" do
-      for content <- ["café", "key✓"] do
-        test_pid = self()
-
-        assert :ok =
-                 Exec.with_env_file(content, fn path ->
-                   send(test_pid, {:bytes, File.read!(path)})
-                   :ok
-                 end)
-
-        assert_received {:bytes, bytes}
-        assert bytes === content
-      end
-    end
-
-    test "each call uses a different, random-named path" do
-      test_pid = self()
-      copy_fn = fn path -> send(test_pid, {:path, path}) && :ok end
-
-      assert :ok = Exec.with_env_file("x", copy_fn)
-      assert :ok = Exec.with_env_file("x", copy_fn)
-
-      assert_received {:path, first}
-      assert_received {:path, second}
-      assert first !== second
-      refute Regex.match?(~r/k6-env-\d{1,6}\z/, first)
-    end
-
-    test "file exists with mode 0600 and content inside copy_fn" do
-      test_pid = self()
-
-      assert :ok =
-               Exec.with_env_file("A='1'\n", fn path ->
-                 send(test_pid, {:seen, path, File.read!(path), Bitwise.band(File.stat!(path).mode, 0o777)})
-                 :ok
-               end)
-
-      assert_received {:seen, path, "A='1'\n", 0o600}
-      refute File.exists?(path)
-    end
-
-    test "file is gone after an error return" do
-      test_pid = self()
-
-      assert {:error, :boom} =
-               Exec.with_env_file("x", fn path ->
-                 send(test_pid, {:path, path})
-                 {:error, :boom}
-               end)
-
-      assert_received {:path, path}
-      refute File.exists?(path)
-    end
-
-    test "file is gone when copy_fn raises" do
-      test_pid = self()
-
-      assert_raise RuntimeError, fn ->
-        Exec.with_env_file("x", fn path ->
-          send(test_pid, {:path, path})
-          raise "boom"
-        end)
-      end
-
-      assert_received {:path, path}
-      refute File.exists?(path)
     end
   end
 end

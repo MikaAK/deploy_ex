@@ -54,7 +54,7 @@ export CFX_API_KEY=...   # your real key, set locally
 mix deploy_ex.load_test.exec my_app --env-var CFX_API_KEY
 ```
 
-The script reads it as `__ENV.CFX_API_KEY`. Values travel to the runner in a mode-0600 file (`/srv/k6/.k6-env`) that is deleted before k6 starts; the local temp file is removed afterward. A missing or empty variable, or a name that is not `[A-Za-z_][A-Za-z0-9_]*`, aborts before anything is sent.
+The script reads it as `__ENV.CFX_API_KEY`. Values go over the ssh connection that runs k6; they are never written to disk, put on a command line, or printed. A missing or empty variable, or a name that is not `[A-Za-z_][A-Za-z0-9_]*`, aborts before anything is sent.
 
 ## Prometheus Remote Write
 
