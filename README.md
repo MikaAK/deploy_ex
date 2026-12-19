@@ -319,7 +319,7 @@ mix ansible.deploy --only my_app
 
 `mix deploy_ex.autoscale.scale` and `mix deploy_ex.autoscale.refresh` are runtime levers (manual override, rolling deploy) — they call AWS APIs directly and don't edit `variables.tf`. The `ignore_capacity_changes` flag controls whether those runtime overrides survive the next `terraform.apply`.
 
-A single-instance app can run Postgres on its own instance instead of RDS: build with `--no-database` and set `postgres_database = { enabled = true }` (plus `ebs = { enable_secondary = true }`) on the app. Postgres listens on localhost only, its password lives in SSM, and the data volume gets daily EBS snapshots. See [On-Instance Postgres](guides/how-to/on_instance_postgres.md).
+A single-instance app can run Postgres on its own instance instead of RDS: build with `--no-database` and set `postgres_database = { enabled = true }` (plus `ebs = { enable_secondary = true }`) on the app. Postgres listens on localhost only, its password lives in SSM, and the data volume gets scheduled EBS snapshots (daily by default, down to hourly). See [On-Instance Postgres](guides/how-to/on_instance_postgres.md).
 
 The full schema (templates, scheduled scaling, EBS pool, multi-Launch-Template setups) is in [Terraform Variables](guides/reference/terraform_variables.md). Autoscaling internals: [Autoscaling Explanation](guides/explanation/autoscaling.md).
 
