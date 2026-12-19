@@ -47,7 +47,7 @@ Terraform rejects `postgres_database.enabled = true` when `ebs.enable_secondary`
 Terraform (`postgres_database.tf`), only for apps with `enabled = true`:
 
 - A 32-character random password (`random_password`), kept in Terraform state.
-- An SSM SecureString parameter holding it: `/deploy_ex/<env>/<project>/<app>/postgres_password`. The shared instance role can already read `/deploy_ex/<env>/*`.
+- An SSM SecureString parameter holding it: `/deploy_ex/<env>/<project>/<app>/postgres_password`. The existing instance role, shared by every app in the environment, can already read it (see [Warnings](#warnings)).
 - A `PostgresDatabase` tag on the app's instance (its value is the SSM parameter name). Ansible uses it to find the instances, and the snapshot policy uses it to find what to back up.
 - A Data Lifecycle Manager policy that snapshots the `/data` volume daily at 03:00 UTC and keeps the last `snapshot_retention_count` (default 7). It also creates one IAM role for DLM per project and environment.
 - An output `postgres_databases` with each app's SSM parameter name.
@@ -64,7 +64,7 @@ Ansible (the `postgres_database` role in every app's setup playbook, skipped on 
 - Reads the password from SSM and creates the role and database (both named after the app) if they are missing. It re-applies the password on every run, so the role always matches SSM.
 - Writes `DATABASE_URL=ecto://<app>:<password>@localhost/<app>` to `/etc/deploy_ex/<app>/postgres_database.env` (root only, mode 0600). It loads that file into the app's systemd unit through a drop-in, `/etc/systemd/system/<app>.service.d/postgres-database.conf`, and restarts the app if the file changed and the app is running.
 
-Override the names with `postgres_database_name` / `postgres_database_user`, and the variable name with `postgres_database_env_var` (default `DATABASE_URL`), in `group_vars` if needed.
+Override the names with `postgres_database_name` / `postgres_database_user` (1-63 letters, digits, `_` or `-`; the role refuses anything else), and the variable name with `postgres_database_env_var` (default `DATABASE_URL`), in `group_vars` if needed.
 
 ## Give the app its DATABASE_URL
 
@@ -185,6 +185,7 @@ If you need logical backups as well, run `pg_dump` on the instance (`mix deploy_
 
 - Removing `ebs.enable_secondary`, removing the app, or `terraform destroy` deletes the data volume and the database with it. DLM snapshots that already exist are kept.
 - QA nodes do not get the tag, so a QA node of this app has no database.
+- **The password is not isolated per app.** All instances in an environment share one IAM role, and that role has `ssm:GetParameter` and `ssm:PutParameter` on `/deploy_ex/<env>/*`. Any instance in the environment can read every app's Postgres password. It can also overwrite one, and the owning app's next `ansible.setup` would then apply the new value. Postgres listens on localhost only, so a read password is usable only from that app's own instance. Treat every instance in the environment as trusted with these passwords.
 - The identity that runs `terraform.apply` needs Data Lifecycle Manager permissions (`dlm:*`) and `ssm:PutParameter`, which an RDS-only setup did not use.
 
 See also: [Terraform Variables](../reference/terraform_variables.md#postgres_database) | [Database Operations](database_operations.md)
