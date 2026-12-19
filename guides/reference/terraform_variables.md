@@ -15,6 +15,7 @@ deploys/
     iam.tf             <-- instance profiles, policies
     bucket.tf          <-- release / log buckets
     database.tf        <-- RDS (if --no-database wasn't passed)
+    postgres_database.tf <-- on-instance Postgres (only for apps with postgres_database.enabled)
     providers.tf       <-- AWS provider + S3 backend
     outputs.tf         <-- terraform.output reads these
     key-pair-main.tf   <-- generated PEM key pair
@@ -65,6 +66,7 @@ my_app_project = {
     load_balancer = { ... }                 # see below
     autoscaling   = { ... }                 # see below
     ebs           = { ... }                 # see below
+    postgres_database = { ... }             # see below
     tags          = { Owner = "team-backend" }
   }
 }
@@ -267,6 +269,24 @@ Snapshots and encryption:
 Snapshots of an encrypted volume, including DLM snapshots, are encrypted with the same key.
 
 Only the AWS-managed `aws/ebs` key is supported. Its key policy lets any identity in the account use it through EC2, so neither the AWS identity running Terraform nor the instance role (which has `ec2:AttachVolume`) needs extra IAM. With a customer-managed key, every identity that creates or attaches the volume would also need KMS permissions on that key, so it is not offered.
+
+### `postgres_database`
+
+Runs PostgreSQL on this app's own instance instead of RDS. Pair it with `--no-database` (or `resource_databases = {}`) to have no RDS at all.
+
+```hcl
+postgres_database = {
+  enabled                  = true
+  snapshot_retention_count = 7
+}
+```
+
+| Field | Default | Notes |
+|-------|---------|-------|
+| `enabled` | `false` | Install Postgres on the instance, with its data on `/data`. Requires `ebs.enable_secondary = true`, `instance_count = 1` and autoscaling off (Terraform validation fails otherwise) |
+| `snapshot_retention_count` | `7` | Daily EBS snapshots of `/data` to keep |
+
+When the field is absent or `enabled = false`, nothing is created and the plan does not change. Setup, the `DATABASE_URL`, backups and restore: [On-Instance Postgres](../how-to/on_instance_postgres.md).
 
 ## Common Workflows
 
