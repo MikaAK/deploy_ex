@@ -289,6 +289,16 @@ defmodule DeployEx.PostgresDatabaseTest do
     end
   end
 
+  describe "iam.tf — instance role" do
+    test "denies instances writing any app's Postgres password, keeping other SSM writes",
+         %{default_dir: dir} do
+      iam = read_rendered(dir, "terraform/iam.tf")
+
+      assert iam =~ ~r/Effect = "Deny"\s+Action = \[\s+"ssm:PutParameter"\s+\]\s+Resource = "arn:aws:ssm:\*:\*:parameter\/deploy_ex\/\$\{var.environment\}\/\*\/postgres_password"/
+      assert iam =~ ~r/"ssm:GetParameter",\s+"ssm:PutParameter"\s+\]\s+Resource = "arn:aws:ssm:\*:\*:parameter\/deploy_ex\/\$\{var.environment\}\/\*"/
+    end
+  end
+
   describe "save_ami role" do
     test "never bakes an AMI of an instance that runs Postgres" do
       [save_ami] = YamlElixir.read_from_file!(Path.join(@role_dir, "../save_ami/tasks/main.yaml"))
