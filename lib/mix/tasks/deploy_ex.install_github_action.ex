@@ -92,13 +92,14 @@ defmodule Mix.Tasks.DeployEx.InstallGithubAction do
     end
   end
 
-  defp parse_args(args) do
+  @doc false
+  def parse_args(args) do
     {opts, _extra_args} = OptionParser.parse!(args,
-      aliases: [f: :force, q: :quit, d: :pem_directory, p: :pem],
+      aliases: [f: :force, q: :quiet, d: :pem_directory, p: :pem],
       switches: [
         force: :boolean,
         quiet: :boolean,
-        pem_directory: :boolean,
+        pem_directory: :string,
         pem: :string
       ]
     )
