@@ -180,11 +180,38 @@ variable "deploy_ex_project" {
       })))
     }))
 
+    # Runs PostgreSQL on this app's own instance instead of RDS. Needs
+    # ebs.enable_secondary = true (the database lives on the /data volume)
+    # and a single, non-autoscaled instance.
+    postgres_database = optional(object({
+      enabled                  = optional(bool, false)
+      snapshot_retention_count = optional(number, 7)
+    }))
+
     app_port       = optional(number)
     use_latest_ami = optional(bool)
 
     tags = optional(map(string))
   }))
+
+  validation {
+    condition = alltrue([
+      for project in values(var.deploy_ex_project) :
+      try(project.postgres_database.enabled, false) != true || try(project.ebs.enable_secondary, false) == true
+    ])
+    error_message = "postgres_database.enabled requires ebs.enable_secondary = true, so the database lives on the /data volume that outlives the instance."
+  }
+
+  validation {
+    condition = alltrue([
+      for project in values(var.deploy_ex_project) :
+      try(project.postgres_database.enabled, false) != true || (
+        coalesce(try(project.instance_count, null), 1) == 1 &&
+        try(project.autoscaling.enable, false) != true
+      )
+    ])
+    error_message = "postgres_database.enabled requires a single instance: instance_count must be 1 and autoscaling must be off."
+  }
 
   default = {
     sentry = {

@@ -1,0 +1,170 @@
+- name: postgres_database
+  when: postgres_database_password_parameter | default('') != ''
+  become: true
+  block:
+    # The database must live on the /data EBS volume, which is a separate
+    # Terraform resource and survives instance replacement. Never fall back
+    # to the root volume, which is deleted with the instance.
+    - name: Check that /data is a mounted volume
+      command: mountpoint -q /data
+      register: postgres_database_data_mount
+      changed_when: false
+      failed_when: false
+
+    - name: Refuse to run without the /data volume
+      fail:
+        msg: "/data is not mounted; postgres_database needs ebs.enable_secondary = true on this app"
+      when: postgres_database_data_mount.rc != 0
+
+    - name: Install PostgreSQL from the distro
+      apt:
+        name: postgresql
+        state: present
+        update_cache: true
+
+    - name: Find the installed PostgreSQL major version
+      shell: ls /usr/lib/postgresql | sort -V | tail -n 1
+      register: postgres_database_version_result
+      changed_when: false
+
+    - name: Set the PostgreSQL major version
+      set_fact:
+        postgres_database_version: "{{ postgres_database_version_result.stdout }}"
+
+    - name: Set PostgreSQL paths
+      set_fact:
+        postgres_database_conf_dir: "/etc/postgresql/{{ postgres_database_version }}/main"
+        postgres_database_data_dir: "/data/postgresql/{{ postgres_database_version }}/main"
+
+    - name: Check for a cluster already on /data for this major version
+      stat:
+        path: "{{ postgres_database_data_dir }}/PG_VERSION"
+      register: postgres_database_existing_cluster
+
+    - name: Look for clusters of other major versions on /data
+      find:
+        paths: /data/postgresql
+        patterns: PG_VERSION
+        recurse: true
+        depth: 3
+      register: postgres_database_other_clusters
+      when: not postgres_database_existing_cluster.stat.exists
+
+    # A new major version would otherwise start an empty cluster next to the
+    # old data, and the app would come up against an empty database.
+    - name: Refuse to start an empty cluster beside data from another major version
+      fail:
+        msg: >-
+          /data/postgresql holds a cluster from another PostgreSQL major version
+          ({{ postgres_database_other_clusters.files | map(attribute='path') | join(', ') }})
+          but none for {{ postgres_database_version }}. Upgrade it by hand
+          (pg_upgradecluster) before re-running this role.
+      when:
+        - not postgres_database_existing_cluster.stat.exists
+        - postgres_database_other_clusters.matched > 0
+
+    - name: Stop PostgreSQL before moving the new cluster onto /data
+      systemd:
+        name: "postgresql@{{ postgres_database_version }}-main"
+        state: stopped
+      when: not postgres_database_existing_cluster.stat.exists
+
+    - name: Create the data directory on /data
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: "0700"
+      loop:
+        - /data/postgresql
+        - "/data/postgresql/{{ postgres_database_version }}"
+        - "{{ postgres_database_data_dir }}"
+
+    # Only runs on first setup: the distro package just created an empty
+    # cluster under /var/lib/postgresql; copy it onto /data. On a replacement
+    # instance /data already holds the cluster and this is skipped.
+    - name: Seed /data with the freshly created cluster
+      command: "cp -a /var/lib/postgresql/{{ postgres_database_version }}/main/. {{ postgres_database_data_dir }}/"
+      args:
+        creates: "{{ postgres_database_data_dir }}/PG_VERSION"
+      register: postgres_database_seed
+
+    - name: Point PostgreSQL at the data directory on /data
+      lineinfile:
+        path: "{{ postgres_database_conf_dir }}/postgresql.conf"
+        regexp: '^#?data_directory\s*='
+        line: "data_directory = '{{ postgres_database_data_dir }}'"
+      register: postgres_database_data_dir_conf
+
+    - name: Listen on localhost only
+      lineinfile:
+        path: "{{ postgres_database_conf_dir }}/postgresql.conf"
+        regexp: '^#?listen_addresses\s*='
+        line: "listen_addresses = 'localhost'"
+      register: postgres_database_listen_conf
+
+    - name: Create the PostgreSQL systemd drop-in directory
+      file:
+        path: /etc/systemd/system/postgresql@.service.d
+        state: directory
+        mode: "0755"
+
+    - name: Start PostgreSQL only once /data is mounted
+      copy:
+        dest: /etc/systemd/system/postgresql@.service.d/deploy-ex-data.conf
+        content: |
+          [Unit]
+          RequiresMountsFor=/data
+        mode: "0644"
+      register: postgres_database_mount_dropin
+
+    - name: Restart PostgreSQL to apply the configuration
+      systemd:
+        name: "postgresql@{{ postgres_database_version }}-main"
+        state: restarted
+        daemon_reload: true
+      when: >-
+        postgres_database_seed.changed or
+        postgres_database_data_dir_conf.changed or
+        postgres_database_listen_conf.changed or
+        postgres_database_mount_dropin.changed
+
+    - name: Start PostgreSQL on boot
+      systemd:
+        name: "postgresql@{{ postgres_database_version }}-main"
+        state: started
+        enabled: true
+
+    - name: Wait for PostgreSQL to accept connections
+      command: runuser -u postgres -- pg_isready
+      register: postgres_database_ready
+      until: postgres_database_ready.rc == 0
+      retries: 30
+      delay: 2
+      changed_when: false
+
+    - name: Read the database password from SSM
+      command: >-
+        aws ssm get-parameter
+        --region {{ postgres_database_aws_region }}
+        --name {{ postgres_database_password_parameter }}
+        --with-decryption
+        --query Parameter.Value
+        --output text
+      register: postgres_database_password
+      changed_when: false
+      no_log: true
+
+    # Re-applies the password every run so the role always matches SSM.
+    - name: Create the app role and database
+      command: runuser -u postgres -- psql -v ON_ERROR_STOP=1 -d postgres
+      args:
+        stdin: |
+          SELECT format('CREATE ROLE %I LOGIN', '{{ postgres_database_user }}')
+            WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{{ postgres_database_user }}')\gexec
+          ALTER ROLE "{{ postgres_database_user }}" WITH LOGIN PASSWORD '{{ postgres_database_password.stdout }}';
+          SELECT format('CREATE DATABASE %I OWNER %I', '{{ postgres_database_name }}', '{{ postgres_database_user }}')
+            WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '{{ postgres_database_name }}')\gexec
+      changed_when: false
+      no_log: true

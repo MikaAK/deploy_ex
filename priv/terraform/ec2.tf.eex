@@ -28,7 +28,7 @@ module "ec2_instance" {
   instance_name  = each.value.name
   environment    = var.environment
 
-  tags                       = try(each.value.tags, null)
+  tags                       = merge(try(each.value.tags, null), local.postgres_database_instance_tags[each.key])
   instance_type              = try(each.value.instance_type, null)
   instance_count             = try(each.value.instance_count, null)
   instance_availability_zone = try(each.value.instance_availability_zone, null)
