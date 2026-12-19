@@ -116,7 +116,7 @@ mix terraform.plan --target module.aws_instance_my_app
 
 | Flag | Disables |
 |------|----------|
-| `--no-database` | RDS Postgres (terraform only) |
+| `--no-database` | RDS Postgres (terraform only). To run Postgres on an app's own instance instead, see [On-Instance Postgres](../how-to/on_instance_postgres.md) |
 | `--no-redis` | Redis + Redis Stack (terraform only) |
 | `--no-grafana` | Grafana UI |
 | `--no-loki` | Grafana Loki + Alloy log shipping |
