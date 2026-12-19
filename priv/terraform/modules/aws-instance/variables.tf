@@ -108,6 +108,13 @@ variable "instance_ebs_secondary_snapshot_id" {
   nullable    = true
 }
 
+variable "instance_ebs_secondary_encrypted" {
+  description = "Encrypt the secondary EBS volume with the AWS-managed aws/ebs key. Turning this on for an existing unencrypted volume REPLACES the volume and deletes its data; restore it with instance_ebs_secondary_snapshot_id in the same apply."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
 ### Instances ###
 #################
 
