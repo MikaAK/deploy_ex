@@ -236,6 +236,9 @@ resource "aws_ebs_volume" "ec2_ebs" {
   size              = var.instance_ebs_secondary_size
   snapshot_id       = var.instance_ebs_secondary_snapshot_id
   type              = "gp3"
+  # null when off, so the plan is unchanged for existing volumes and for
+  # accounts with EBS encryption by default (where false would never match).
+  encrypted = var.instance_ebs_secondary_encrypted ? true : null
 
   tags = merge({
     Name            = "${local.kebab_instance_name}-ebs-${var.environment}-${count.index}"

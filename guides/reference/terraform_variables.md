@@ -226,6 +226,7 @@ ebs = {
   primary_size           = 16
   secondary_size         = 16
   secondary_snapshot_id  = "snap-..."
+  secondary_encrypted    = true
 }
 ```
 
@@ -235,8 +236,37 @@ ebs = {
 | `primary_size` | `16` | Root volume size (GB) |
 | `secondary_size` | `16` | Secondary volume size (GB) |
 | `secondary_snapshot_id` | `null` | Restore the secondary volume from this snapshot |
+| `secondary_encrypted` | unset | Encrypt the secondary volume with the AWS-managed `aws/ebs` key. **Turning it on for an existing unencrypted volume replaces the volume and deletes its data.** See below. |
 
 When autoscaling is enabled, deploy_ex provisions a pool of secondary volumes equal to `max_size` (one per potential instance) so any instance can attach one in its AZ.
+
+#### Encrypting the secondary volume
+
+`secondary_encrypted = true` creates the secondary volume encrypted with the account's AWS-managed `aws/ebs` key. It applies to every secondary volume of the app, including the autoscaling pool. The root volume is not affected.
+
+Leaving it unset, or setting it to `false`, leaves encryption to AWS as before. The plan does not change for existing volumes. In an account with EBS encryption by default turned on, AWS still encrypts new volumes.
+
+**Turning it on for an existing volume deletes the data on it.** AWS cannot encrypt a volume in place, so Terraform destroys the volume and creates a new, empty, encrypted one. The plan shows `aws_ebs_volume` "must be replaced". Terraform cannot prevent this: a `precondition` or validation only sees the configuration, not whether the current volume is encrypted, and `prevent_destroy` cannot depend on a variable. Read every plan before applying.
+
+To encrypt an existing volume and keep its data:
+
+1. Stop writes to `/data` (for example, stop the app).
+2. `mix terraform.create_ebs_snapshot my_app` and wait until the snapshot is `completed`.
+3. Set `secondary_encrypted = true` and `secondary_snapshot_id = "<that snapshot>"` together, then plan and apply. The new encrypted volume starts from the snapshot. Anything written after the snapshot is lost.
+4. Keep `secondary_snapshot_id` set afterwards. Removing it also replaces the volume.
+
+Snapshots and encryption:
+
+| Snapshot | `secondary_encrypted` | New volume |
+|----------|-----------------------|------------|
+| encrypted | unset or `false` | encrypted, with the snapshot's key |
+| encrypted | `true` | encrypted, with the snapshot's key |
+| unencrypted | unset or `false` | unencrypted (encrypted if the account encrypts by default) |
+| unencrypted | `true` | encrypted with `aws/ebs` |
+
+Snapshots of an encrypted volume, including DLM snapshots, are encrypted with the same key.
+
+Only the AWS-managed `aws/ebs` key is supported. Its key policy lets any identity in the account use it through EC2, so neither the AWS identity running Terraform nor the instance role (which has `ec2:AttachVolume`) needs extra IAM. With a customer-managed key, every identity that creates or attaches the volume would also need KMS permissions on that key, so it is not offered.
 
 ## Common Workflows
 
