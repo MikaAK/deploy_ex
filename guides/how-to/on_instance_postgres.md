@@ -97,7 +97,75 @@ Take an extra snapshot before risky changes:
 mix terraform.create_ebs_snapshot my_app --description "before migration"
 ```
 
-To restore, snapshot the current volume first, then set `ebs.secondary_snapshot_id = "snap-..."` and run `mix terraform.apply`. Terraform replaces the data volume (and, because the volume ID is in the user data, the instance) with one built from the snapshot. Run `mix ansible.setup --only my_app` afterwards.
+### Restore from a snapshot
+
+This runbook has been checked against the Terraform and Ansible code only. It has not been run against AWS yet. Expect the app to be down from step 3 until step 7 completes.
+
+1. **Find the snapshot.** DLM tags its snapshots with the policy ID. List the newest ones for the app:
+
+   ```bash
+   aws ec2 describe-snapshots --owner-ids self \
+     --filters "Name=tag:PostgresDatabase,Values=/deploy_ex/<env>/<project>/<app>/postgres_password" \
+     --query 'reverse(sort_by(Snapshots,&StartTime))[].[SnapshotId,StartTime,VolumeSize]' --output table
+   ```
+
+   If the filter returns nothing, filter on `tag:aws:dlm:lifecycle-policy-id` instead. Find the ID with `aws dlm get-lifecycle-policies`.
+
+2. **Snapshot the current volume**, so the restore itself can be undone:
+
+   ```bash
+   mix terraform.create_ebs_snapshot my_app --description "before restore"
+   ```
+
+3. **Stop writes and release the volume.** Terraform detaches the current volume during the apply, and AWS can hang on a volume that is still mounted. On the instance (`mix deploy_ex.ssh my_app`):
+
+   ```bash
+   systemctl stop my_app
+   systemctl stop postgresql
+   umount /data
+   ```
+
+   The app is down from here.
+
+4. **Point the volume at the snapshot.** In `variables.tf`:
+
+   ```hcl
+   ebs = {
+     enable_secondary      = true
+     secondary_size        = 20                 # at least the snapshot's size
+     secondary_snapshot_id = "snap-0123456789abcdef0"
+   }
+   ```
+
+5. **Plan, then apply.**
+
+   ```bash
+   mix terraform.plan
+   mix terraform.apply
+   ```
+
+   The plan must show these replacements and nothing unexpected:
+   - the app's `aws_ebs_volume` (a new `snapshot_id` forces a new volume)
+   - its `aws_volume_attachment`
+   - its `aws_instance`, because the volume ID is part of the instance's user data
+
+   The old data volume is **deleted**, which is why step 2 matters. The password, SSM parameter and snapshot policy do not change.
+
+6. **Wait for the new instance to boot.** cloud-init mounts the restored volume on `/data` (it keeps the existing filesystem), then starts the app from the release bucket. Postgres is not installed yet, so the app cannot connect and systemd keeps restarting it.
+
+7. **Run setup.** The `setup-new-nodes` workflow picks up the new instance within 15 minutes, or run it yourself:
+
+   ```bash
+   mix ansible.setup --only my_app
+   ```
+
+   If the role stops with "/data is not mounted", the volume attached after cloud-init stopped waiting for it (120 s). Run `/usr/local/sbin/prepare-ebs-volume.sh` on the instance, then run setup again.
+
+   The role finds the cluster on `/data` and uses it. It re-applies the password from SSM, so the restored role matches the current password. Postgres replays its WAL on start, as after a power loss. The app connects on its next restart.
+
+8. **Check the data,** for example with `psql` on the instance (`sudo -u postgres psql my_app`). If the restore is wrong, repeat from step 3 with the snapshot from step 2.
+
+9. **Leave `secondary_snapshot_id` in place.** Removing it later changes the volume's `snapshot_id` again, so Terraform would replace the volume with an empty one.
 
 If you need logical backups as well, run `pg_dump` on the instance (`mix deploy_ex.ssh my_app`). `mix terraform.dump_database` and `mix terraform.restore_database` work with RDS only.
 
