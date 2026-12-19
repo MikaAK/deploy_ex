@@ -247,14 +247,16 @@ Runs PostgreSQL on this app's own instance instead of RDS. Pair it with `--no-da
 ```hcl
 postgres_database = {
   enabled                  = true
+  snapshot_interval_hours  = 24
   snapshot_retention_count = 7
 }
 ```
 
 | Field | Default | Notes |
 |-------|---------|-------|
-| `enabled` | `false` | Install Postgres on the instance, with its data on `/data`. Requires `ebs.enable_secondary = true`, `instance_count = 1` and autoscaling off (Terraform validation fails otherwise) |
-| `snapshot_retention_count` | `7` | Daily EBS snapshots of `/data` to keep |
+| `enabled` | `false` | Install Postgres on the instance, with its data on `/data`. Requires `ebs.enable_secondary = true`, `instance_count = 1`, autoscaling off and `use_latest_ami` off (Terraform validation fails otherwise) |
+| `snapshot_interval_hours` | `24` | Hours between EBS snapshots of `/data`: 1, 2, 3, 4, 6, 8, 12 or 24 |
+| `snapshot_retention_count` | `7` | Number of snapshots to keep, 1 to 1000 (hourly for 3 days: interval `1`, count `72`) |
 
 When the field is absent or `enabled = false`, nothing is created and the plan does not change. Setup, the `DATABASE_URL`, backups and restore: [On-Instance Postgres](../how-to/on_instance_postgres.md).
 

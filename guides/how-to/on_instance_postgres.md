@@ -26,7 +26,8 @@ This fits single-node apps that do not need RDS's managed failover, point-in-tim
 
        postgres_database = {
          enabled = true
-         # snapshot_retention_count = 7
+         # snapshot_interval_hours  = 24   # 1, 2, 3, 4, 6, 8, 12 or 24
+         # snapshot_retention_count = 7    # 1 to 1000 snapshots
        }
      }
    }
@@ -40,7 +41,9 @@ This fits single-node apps that do not need RDS's managed failover, point-in-tim
    mix ansible.setup --only my_app
    ```
 
-Terraform rejects `postgres_database.enabled = true` when `ebs.enable_secondary` is not `true`, when `instance_count` is more than 1, or when autoscaling is on.
+Run step 3's `ansible.setup` yourself also when you turn the option on for an instance that already exists. Terraform only adds a tag to it (the instance is not replaced), and the `setup-new-nodes` workflow skips instances already tagged `SetupComplete=true`, so nothing else installs Postgres on it.
+
+Terraform rejects `postgres_database.enabled = true` when `ebs.enable_secondary` is not `true`, when `instance_count` is more than 1, when autoscaling is on, or when `use_latest_ami` is on (see [Warnings](#warnings)).
 
 ## What gets created
 
@@ -49,7 +52,7 @@ Terraform (`postgres_database.tf`), only for apps with `enabled = true`:
 - A 32-character random password (`random_password`), kept in Terraform state.
 - An SSM SecureString parameter holding it: `/deploy_ex/<env>/<project>/<app>/postgres_password`. The existing instance role, shared by every app in the environment, can already read it (see [Warnings](#warnings)).
 - A `PostgresDatabase` tag on the app's instance (its value is the SSM parameter name). Ansible uses it to find the instances, and the snapshot policy uses it to find what to back up.
-- A Data Lifecycle Manager policy that snapshots the `/data` volume daily at 03:00 UTC and keeps the last `snapshot_retention_count` (default 7). It also creates one IAM role for DLM per project and environment.
+- A Data Lifecycle Manager policy that snapshots the `/data` volume every `snapshot_interval_hours` (default 24, starting at 03:00 UTC) and keeps the last `snapshot_retention_count` (default 7). It also creates one IAM role for DLM per project and environment.
 - An output `postgres_databases` with each app's SSM parameter name.
 
 No security group rule is added. Postgres is never reachable from the network.
@@ -62,7 +65,8 @@ Ansible (the `postgres_database` role in every app's setup playbook, skipped on 
 - Sets `listen_addresses = 'localhost'`. Debian's default `pg_hba.conf` already allows only local socket and loopback connections, with a password for TCP.
 - Adds a systemd drop-in so Postgres starts only after `/data` is mounted.
 - Reads the password from SSM and creates the role and database (both named after the app) if they are missing. It re-applies the password on every run, so the role always matches SSM.
-- Writes `DATABASE_URL=ecto://<app>:<password>@localhost/<app>` to `/etc/deploy_ex/<app>/postgres_database.env` (root only, mode 0600). It loads that file into the app's systemd unit through a drop-in, `/etc/systemd/system/<app>.service.d/postgres-database.conf`, and restarts the app if the file changed and the app is running.
+- Writes `DATABASE_URL=ecto://<app>:<password>@localhost/<app>` to `/etc/deploy_ex/<app>/postgres_database.env` (root only, mode 0600). It loads that file into the app's systemd unit through a drop-in, `/etc/systemd/system/<app>.service.d/postgres-database.conf`, and restarts the app if the file changed and the app is running. The drop-in also orders the app after the Postgres cluster (`After=`/`Wants=postgresql@<major>-main.service`), so at boot the app starts once Postgres is up.
+- The `save_ami` role skips instances with the tag, so no AMI is ever made of an instance running Postgres. Such an AMI would contain the env file with the password and a copy of `/data`.
 
 Override the names with `postgres_database_name` / `postgres_database_user` (1-63 letters, digits, `_` or `-`; the role refuses anything else), and the variable name with `postgres_database_env_var` (default `DATABASE_URL`), in `group_vars` if needed.
 
@@ -81,8 +85,6 @@ Things to know:
 - **Deploys keep it.** The URL lives in a systemd drop-in. `ansible.deploy` and the instance's boot script rewrite only the main unit file, so they leave the drop-in alone. Nothing needs to change in CI.
 - **If a build-time `DATABASE_URL` also exists** (for example a `__DEPLOY_EX__DATABASE_URL` secret read in `config/config.exs` or `config/prod.exs`), whichever config the app reads last wins. `config/runtime.exs` runs at boot, after the compile-time config, so a `runtime.exs` that reads `DATABASE_URL` uses the instance's value. A URL read only at compile time is baked into the release, and the instance's value is ignored. Set it in one place only.
 - **The password is alphanumeric.** Terraform generates it without special characters, and the role refuses any other SSM value, so the URL needs no encoding.
-- **Turning the option off** removes the env file and the drop-in on the next `ansible.setup`. After that, the app no longer gets the URL. PostgreSQL stays installed and the data stays on `/data`. Remove them by hand if you no longer need them.
-
 To read the password yourself:
 
 ```bash
@@ -93,15 +95,39 @@ aws ssm get-parameter --with-decryption \
 
 The password is never written to a committed file.
 
+## Turn it off
+
+Set `enabled = false` (or remove `postgres_database`) and apply. Then:
+
+- Terraform destroys the password, the SSM parameter and the snapshot policy, and removes the `PostgresDatabase` tag. **Backups stop.** Snapshots already taken are kept.
+- PostgreSQL keeps running on the instance with its data and its current password. The `/data` volume stays.
+- The app keeps the URL it started with until it restarts. Nothing restarts it.
+- The next `ansible.setup --only my_app` removes the env file and the drop-in, and reloads systemd. It does not restart the app. After the app's next restart it has no `DATABASE_URL` from the instance, so give it a URL another way first.
+- Uninstall PostgreSQL and clear `/data` by hand when you no longer need them.
+
 ## Reboots and instance replacement
 
-- **Reboot:** `/data` is in `/etc/fstab`, and Postgres waits for it, so the database comes back with the instance.
-- **Instance replacement:** the `/data` volume is a separate Terraform resource. It is re-attached to the new instance, and cloud-init keeps its existing filesystem. The new instance has no Postgres until `ansible.setup` runs (the `setup-new-nodes` workflow does this, or run it by hand). The role then finds the cluster on `/data` and uses it. Until then the app cannot connect.
+- **Reboot:** `/data` is in `/etc/fstab`, and Postgres waits for it, so the database comes back with the instance. The app waits for Postgres.
+- **If `/data` does not mount** (the volume is missing or slow to attach): cloud-init's `prepare-ebs-volume.sh` gives up after 120 s and still exits successfully, and the fstab entry is `nofail`, so the instance boots anyway. Postgres does not start, because it requires `/data`. The app still starts, with a URL pointing at a database that is down, and fails to connect. Check `systemctl status data.mount postgresql@*` and `/var/log/cloud-init-output.log`.
+- **Instance replacement:** the `/data` volume is a separate Terraform resource. While that resource is unchanged, it is re-attached to the new instance, and cloud-init keeps its existing filesystem. The new instance has no Postgres until `ansible.setup` runs (the `setup-new-nodes` workflow does this, or run it by hand). The role then finds the cluster on `/data` and uses it. Until then the app cannot connect.
+- **Volume replacement deletes the database.** The volume has no `prevent_destroy`. Terraform replaces it, and the old volume with the database is deleted, when any of these change: `ebs.secondary_snapshot_id`, the instance's availability zone (`instance_availability_zone`, or the subnet Terraform picked when it is unset), or `ebs.enable_secondary` (turning it off destroys the volume). Check every plan for `aws_ebs_volume` replacement and snapshot first.
 - **PostgreSQL major version change:** if a newer base image ships a different major version, the role stops with an error instead of starting an empty cluster. Upgrade the cluster by hand (`pg_upgradecluster`) first.
 
 ## Backups
 
-The daily DLM snapshots are crash-consistent copies of `/data`. Postgres keeps its WAL on the same volume, so a snapshot restores like a server that lost power. They are not point-in-time recovery: you can lose up to a day of writes.
+The DLM snapshots are crash-consistent copies of `/data`. Postgres keeps its WAL on the same volume, so a snapshot restores like a server that lost power. They are not point-in-time recovery: you can lose the writes since the last snapshot, up to `snapshot_interval_hours`.
+
+The default is one snapshot a day, kept for 7 days. For about an hour of worst-case loss, take one every hour and keep 72 (three days):
+
+```hcl
+postgres_database = {
+  enabled                  = true
+  snapshot_interval_hours  = 1
+  snapshot_retention_count = 72
+}
+```
+
+`snapshot_retention_count` counts snapshots, not days, so keep `interval × count` equal to how far back you want to go. EBS snapshots are incremental: each one stores only the blocks that changed since the previous one. More frequent snapshots cost more when the database changes a lot (vacuum and index rebuilds rewrite blocks too), and little when it is mostly idle. AWS bills for snapshot storage, and keeps it in S3.
 
 Take an extra snapshot before risky changes:
 
@@ -113,7 +139,7 @@ mix terraform.create_ebs_snapshot my_app --description "before migration"
 
 This runbook has been checked against the Terraform and Ansible code only. It has not been run against AWS yet. Expect the app to be down from step 3 until step 7 completes.
 
-1. **Find the snapshot.** DLM tags its snapshots with the policy ID. List the newest ones for the app:
+1. **Find the snapshot.** DLM tags its snapshots with the policy ID. With hourly snapshots there can be dozens; pick the newest one taken before the problem. List the newest ones for the app:
 
    ```bash
    aws ec2 describe-snapshots --owner-ids self \
@@ -177,7 +203,7 @@ This runbook has been checked against the Terraform and Ansible code only. It ha
 
 8. **Check the data,** for example with `psql` on the instance (`sudo -u postgres psql my_app`). If the restore is wrong, repeat from step 3 with the snapshot from step 2.
 
-9. **Leave `secondary_snapshot_id` in place.** Removing it later changes the volume's `snapshot_id` again, so Terraform would replace the volume with an empty one.
+9. **Leave `secondary_snapshot_id` in place.** Removing it later changes the volume's `snapshot_id` again, so Terraform would replace the volume with an empty one. The new instance carries the `PostgresDatabase` tag, so scheduled snapshots continue on the restored volume.
 
 If you need logical backups as well, run `pg_dump` on the instance (`mix deploy_ex.ssh my_app`). `mix terraform.dump_database` and `mix terraform.restore_database` work with RDS only.
 
@@ -185,6 +211,9 @@ If you need logical backups as well, run `pg_dump` on the instance (`mix deploy_
 
 - Removing `ebs.enable_secondary`, removing the app, or `terraform destroy` deletes the data volume and the database with it. DLM snapshots that already exist are kept.
 - QA nodes do not get the tag, so a QA node of this app has no database.
+- **No AMIs.** `save_ami` skips instances running Postgres, and Terraform rejects `use_latest_ami` together with the option. A saved AMI would include the env file with the password and a snapshot of `/data`. Instances of this app always boot from the base image and need `ansible.setup`.
+- **Terraform state holds the password.** Both `random_password` and the SSM parameter's value are stored in plain text in the Terraform state. Anyone who can read the state bucket can read the password.
+- **Encryption at rest** depends on your account's EBS default encryption setting: the data volume does not set `encrypted`. Turning it on for an existing volume means replacing it (snapshot, then restore into an encrypted volume).
 - **The password is not isolated per app.** All instances in an environment share one IAM role, and that role has `ssm:GetParameter` and `ssm:PutParameter` on `/deploy_ex/<env>/*`. Any instance in the environment can read every app's Postgres password. It can also overwrite one, and the owning app's next `ansible.setup` would then apply the new value. Postgres listens on localhost only, so a read password is usable only from that app's own instance. Treat every instance in the environment as trusted with these passwords.
 - The identity that runs `terraform.apply` needs Data Lifecycle Manager permissions (`dlm:*`) and `ssm:PutParameter`, which an RDS-only setup did not use.
 
