@@ -198,4 +198,104 @@ defmodule DeployEx.PostgresDatabaseTest do
       assert defaults =~ ~s(postgres_database_user: "{{ app_name }}")
     end
   end
+
+  # SECTION: runtime DATABASE_URL for the app's systemd unit
+
+  describe "postgres_database role — runtime DATABASE_URL" do
+    setup do
+      %{
+        enabled_tasks: enabled_block_tasks(),
+        all_tasks: role_tasks_yaml(),
+        defaults: YamlElixir.read_from_file!(Path.join(@role_dir, "defaults/main.yaml"))
+      }
+    end
+
+    test "the env var name defaults to DATABASE_URL and is a role default", %{defaults: defaults} do
+      assert defaults["postgres_database_env_var"] === "DATABASE_URL"
+    end
+
+    test "writes the URL into a root-only env file", %{enabled_tasks: tasks, defaults: defaults} do
+      task = find_task!(tasks, "Write the app's database URL")
+
+      assert task["copy"]["dest"] === "{{ postgres_database_env_file }}"
+      assert task["copy"]["mode"] === "0600"
+      assert task["copy"]["owner"] === "root"
+
+      assert task["copy"]["content"] ===
+               "{{ postgres_database_env_var }}=ecto://{{ postgres_database_user }}:{{ postgres_database_password.stdout }}@localhost/{{ postgres_database_name }}\n"
+
+      assert defaults["postgres_database_env_file"] ===
+               "/etc/deploy_ex/{{ app_name }}/postgres_database.env"
+    end
+
+    test "loads the env file into the app's unit through a drop-in", %{enabled_tasks: tasks, defaults: defaults} do
+      task = find_task!(tasks, "Load the database URL into the app's systemd unit")
+
+      assert task["copy"]["dest"] === "{{ postgres_database_app_dropin }}"
+      assert task["copy"]["content"] === "[Service]\nEnvironmentFile={{ postgres_database_env_file }}\n"
+
+      assert defaults["postgres_database_app_dropin"] ===
+               "/etc/systemd/system/{{ app_name }}.service.d/postgres-database.conf"
+    end
+
+    test "restarts the app only when the URL or drop-in changed and the app is active",
+         %{enabled_tasks: tasks} do
+      task = find_task!(tasks, "Restart the app to pick up the database URL")
+
+      assert task["systemd"]["name"] === "{{ app_name }}"
+      assert task["systemd"]["state"] === "restarted"
+      assert task["systemd"]["daemon_reload"] === true
+      assert task["when"] =~ "postgres_database_env_file_result.changed"
+      assert task["when"] =~ "postgres_database_app_dropin_result.changed"
+      assert task["when"] =~ "postgres_database_app_state.stdout == 'active'"
+    end
+
+    test "refuses a password that would need URL encoding", %{enabled_tasks: tasks} do
+      task = find_task!(tasks, "Check the password is URL-safe")
+
+      assert task["assert"]["that"] === ["postgres_database_password.stdout is match('^[A-Za-z0-9]+$')"]
+      assert task["no_log"] === true
+    end
+
+    test "never logs a task that touches the password or URL", %{enabled_tasks: tasks} do
+      touching =
+        Enum.filter(tasks, fn task -> inspect(Map.drop(task, ["name"])) =~ "postgres_database_password" end)
+
+      assert length(touching) >= 4
+      assert Enum.all?(touching, &(&1["no_log"] === true))
+    end
+
+    test "removes the env file and drop-in from instances without the tag", %{all_tasks: tasks} do
+      cleanup_block = find_task!(tasks, "postgres_database cleanup")
+
+      assert cleanup_block["when"] === "postgres_database_password_parameter | default('') == ''"
+
+      removed_paths =
+        cleanup_block["block"]
+        |> Enum.filter(&(get_in(&1, ["file", "state"]) === "absent"))
+        |> Enum.map(&get_in(&1, ["file", "path"]))
+        |> Enum.sort()
+
+      assert removed_paths === ["{{ postgres_database_app_dropin }}", "{{ postgres_database_env_file }}"]
+    end
+  end
+
+  describe "postgres_database.tf — password alphabet" do
+    test "generates an alphanumeric password, so the URL needs no encoding", %{default_dir: dir} do
+      resources = read_rendered(dir, "terraform/postgres_database.tf")
+
+      assert resources =~ ~r/resource "random_password" "postgres_database" \{.*?special = false\n/s
+    end
+  end
+
+  defp role_tasks_yaml, do: YamlElixir.read_from_file!(Path.join(@role_dir, "tasks/main.yaml"))
+
+  defp enabled_block_tasks, do: find_task!(role_tasks_yaml(), "postgres_database")["block"]
+
+  defp find_task!(tasks, name) do
+    case Enum.find(tasks, &(&1["name"] === name)) do
+      nil -> flunk("no task named #{inspect(name)}")
+      task -> task
+    end
+  end
 end

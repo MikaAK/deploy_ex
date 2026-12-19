@@ -156,6 +156,15 @@
       changed_when: false
       no_log: true
 
+    # The URL below embeds the password unencoded; Terraform generates it
+    # alphanumeric, and this stops a hand-edited SSM value from breaking it.
+    - name: Check the password is URL-safe
+      assert:
+        that:
+          - postgres_database_password.stdout is match('^[A-Za-z0-9]+$')
+        fail_msg: "the SSM password must be alphanumeric to be used in the database URL"
+      no_log: true
+
     # Re-applies the password every run so the role always matches SSM.
     - name: Create the app role and database
       command: runuser -u postgres -- psql -v ON_ERROR_STOP=1 -d postgres
@@ -168,3 +177,77 @@
             WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '{{ postgres_database_name }}')\gexec
       changed_when: false
       no_log: true
+
+    - name: Create the app's env file directory
+      file:
+        path: "{{ postgres_database_env_file | dirname }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Write the app's database URL
+      copy:
+        dest: "{{ postgres_database_env_file }}"
+        content: "{{ postgres_database_env_var }}=ecto://{{ postgres_database_user }}:{{ postgres_database_password.stdout }}@localhost/{{ postgres_database_name }}\n"
+        owner: root
+        group: root
+        mode: "0600"
+      register: postgres_database_env_file_result
+      no_log: true
+
+    - name: Create the app's systemd drop-in directory
+      file:
+        path: "{{ postgres_database_app_dropin | dirname }}"
+        state: directory
+        mode: "0755"
+
+    # A drop-in survives deploy_node and cloud-init rewriting the main unit.
+    - name: Load the database URL into the app's systemd unit
+      copy:
+        dest: "{{ postgres_database_app_dropin }}"
+        content: "[Service]\nEnvironmentFile={{ postgres_database_env_file }}\n"
+        mode: "0644"
+      register: postgres_database_app_dropin_result
+
+    - name: Reload systemd units
+      systemd:
+        daemon_reload: true
+      when: postgres_database_env_file_result.changed or postgres_database_app_dropin_result.changed
+
+    - name: Check whether the app is running
+      command: "systemctl is-active {{ app_name }}"
+      register: postgres_database_app_state
+      changed_when: false
+      failed_when: false
+
+    - name: Restart the app to pick up the database URL
+      systemd:
+        name: "{{ app_name }}"
+        state: restarted
+        daemon_reload: true
+      when: >-
+        (postgres_database_env_file_result.changed or postgres_database_app_dropin_result.changed)
+        and postgres_database_app_state.stdout == 'active'
+
+# Instances whose app no longer has postgres_database.enabled lose the URL
+# file and drop-in on the next setup. PostgreSQL and the data on /data stay.
+- name: postgres_database cleanup
+  when: postgres_database_password_parameter | default('') == ''
+  become: true
+  block:
+    - name: Remove the app's database URL drop-in
+      file:
+        path: "{{ postgres_database_app_dropin }}"
+        state: absent
+      register: postgres_database_dropin_removed
+
+    - name: Remove the app's database URL env file
+      file:
+        path: "{{ postgres_database_env_file }}"
+        state: absent
+
+    - name: Reload systemd units after removing the drop-in
+      systemd:
+        daemon_reload: true
+      when: postgres_database_dropin_removed.changed
