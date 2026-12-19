@@ -40,6 +40,12 @@ defmodule DeployEx.PostgresDatabaseTest do
       assert variables =~ "snapshot_retention_count = optional(number, 7)"
     end
 
+    test "refuses a snapshot retention DLM would reject at apply time", %{default_dir: dir} do
+      variables = read_rendered(dir, "terraform/variables.tf")
+
+      assert variables =~ "snapshot_retention_count must be a whole number from 1 to 1000"
+    end
+
     test "refuses an enabled app without a secondary EBS data volume", %{default_dir: dir} do
       variables = read_rendered(dir, "terraform/variables.tf")
 
@@ -82,11 +88,14 @@ defmodule DeployEx.PostgresDatabaseTest do
       assert resources =~ "count = each.value.postgres_database.snapshot_retention_count"
     end
 
-    test "opens no network port for Postgres", %{default_dir: dir} do
-      resources = read_rendered(dir, "terraform/postgres_database.tf")
+    test "opens no network port for Postgres anywhere in the rendered Terraform",
+         %{default_dir: default_dir, no_db_dir: no_db_dir} do
+      terraform_files =
+        Enum.flat_map([default_dir, no_db_dir], &Path.wildcard(Path.join(&1, "terraform/**/*.tf")))
 
-      refute resources =~ "5432"
-      refute resources =~ "aws_security_group"
+      assert length(terraform_files) > 10
+      assert Enum.filter(terraform_files, &(File.read!(&1) =~ "5432")) === []
+      refute read_rendered(default_dir, "terraform/postgres_database.tf") =~ "aws_security_group"
     end
 
     test "is rendered even when RDS is turned off", %{no_db_dir: dir} do
@@ -156,14 +165,45 @@ defmodule DeployEx.PostgresDatabaseTest do
       assert role_tasks() =~ ~r/apt:\n\s+name: postgresql\n/
     end
 
-    test "keeps the data directory on /data and only seeds it when it holds no cluster yet" do
+    test "keeps the data directory on /data and never initialises over it" do
       tasks = role_tasks()
 
       assert tasks =~ "/data/postgresql/{{ postgres_database_version }}/main"
-      assert tasks =~ "PG_VERSION"
       assert tasks =~ "data_directory = '{{ postgres_database_data_dir }}'"
       refute tasks =~ "initdb"
       refute tasks =~ "rm -rf"
+    end
+
+    test "seeds /data through a temporary copy that is moved into place only when complete" do
+      tasks = enabled_block_tasks()
+      seed_dir_fact = find_task!(tasks, "Set PostgreSQL paths")["set_fact"]["postgres_database_seed_dir"]
+
+      leftover = find_task!(tasks, "Remove a leftover seed copy from an interrupted run")
+      copy = find_task!(tasks, "Copy the new cluster to a temporary directory on /data")
+      move = find_task!(tasks, "Move the copied cluster into place")
+
+      assert seed_dir_fact === "/data/.postgresql-seed"
+      assert leftover["file"] === %{"path" => "{{ postgres_database_seed_dir }}", "state" => "absent"}
+
+      assert copy["command"] ===
+               "cp -a /var/lib/postgresql/{{ postgres_database_version }}/main {{ postgres_database_seed_dir }}"
+
+      assert move["command"] === "mv -T {{ postgres_database_seed_dir }} {{ postgres_database_data_dir }}"
+
+      for task <- [leftover, copy, move] do
+        assert task["when"] === "not postgres_database_existing_cluster.stat.exists"
+      end
+
+      assert task_index(tasks, leftover) < task_index(tasks, copy)
+      assert task_index(tasks, copy) < task_index(tasks, move)
+      refute inspect(tasks) =~ "creates"
+    end
+
+    test "creates only the parents of the data directory, so the move is a rename" do
+      tasks = enabled_block_tasks()
+
+      assert find_task!(tasks, "Create the data directory parents on /data")["loop"] ===
+               ["/data/postgresql", "/data/postgresql/{{ postgres_database_version }}"]
     end
 
     test "listens on localhost only" do
@@ -189,6 +229,33 @@ defmodule DeployEx.PostgresDatabaseTest do
       assert tasks =~ "WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname"
       assert tasks =~ "WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname"
       assert tasks =~ "\\gexec"
+    end
+
+    test "turns off statement logging in the session before the password is sent" do
+      sql = find_task!(enabled_block_tasks(), "Create the app role and database")["args"]["stdin"]
+      alter_at = :binary.match(sql, "ALTER ROLE") |> elem(0)
+
+      for setting <- [
+            "SET log_min_error_statement = panic;",
+            "SET log_statement = 'none';",
+            "SET log_min_duration_statement = -1;",
+            "SET log_min_duration_sample = -1;"
+          ] do
+        assert {setting_at, _} = :binary.match(sql, setting)
+        assert setting_at < alter_at
+      end
+    end
+
+    test "refuses role and database names that are not plain identifiers" do
+      task = find_task!(enabled_block_tasks(), "Check the database and role names")
+
+      assert task["assert"]["that"] === [
+               "postgres_database_name is match('^[A-Za-z0-9_-]{1,63}$')",
+               "postgres_database_user is match('^[A-Za-z0-9_-]{1,63}$')"
+             ]
+
+      tasks = enabled_block_tasks()
+      assert task_index(tasks, task) < task_index(tasks, find_task!(tasks, "Create the app role and database"))
     end
 
     test "names the database and role after the app by default" do
@@ -257,18 +324,29 @@ defmodule DeployEx.PostgresDatabaseTest do
       assert task["no_log"] === true
     end
 
-    test "never logs a task that touches the password or URL", %{enabled_tasks: tasks} do
-      touching =
-        Enum.filter(tasks, fn task -> inspect(Map.drop(task, ["name"])) =~ "postgres_database_password" end)
+    test "never logs a task that touches the password, the URL or the env file content",
+         %{all_tasks: tasks} do
+      touching = tasks |> flatten_tasks() |> Enum.filter(&touches_secret?/1)
 
-      assert length(touching) >= 4
+      assert touching |> Enum.map(&(&1["name"])) |> Enum.sort() === [
+               "Check the password is URL-safe",
+               "Create the app role and database",
+               "Read the database password from SSM",
+               "Write the app's database URL"
+             ]
+
       assert Enum.all?(touching, &(&1["no_log"] === true))
+    end
+
+    test "only cleans up when the inventory explicitly says the tag is absent", %{defaults: defaults} do
+      refute Map.has_key?(defaults, "postgres_database_password_parameter")
     end
 
     test "removes the env file and drop-in from instances without the tag", %{all_tasks: tasks} do
       cleanup_block = find_task!(tasks, "postgres_database cleanup")
 
-      assert cleanup_block["when"] === "postgres_database_password_parameter | default('') == ''"
+      assert cleanup_block["when"] ===
+               "postgres_database_password_parameter is defined and postgres_database_password_parameter == ''"
 
       removed_paths =
         cleanup_block["block"]
@@ -291,6 +369,20 @@ defmodule DeployEx.PostgresDatabaseTest do
   defp role_tasks_yaml, do: YamlElixir.read_from_file!(Path.join(@role_dir, "tasks/main.yaml"))
 
   defp enabled_block_tasks, do: find_task!(role_tasks_yaml(), "postgres_database")["block"]
+
+  defp task_index(tasks, task), do: Enum.find_index(tasks, &(&1 === task))
+
+  defp flatten_tasks(tasks), do: Enum.flat_map(tasks, &([&1 | flatten_tasks(&1["block"] || [])]))
+
+  defp touches_secret?(%{"block" => _}), do: false
+
+  defp touches_secret?(task) do
+    body = inspect(Map.drop(task, ["name"]))
+
+    body =~ ~r/postgres_database_password(?!_parameter)|ecto:\/\// or
+      get_in(task, ["copy", "dest"]) === "{{ postgres_database_env_file }}" or
+      get_in(task, ["template", "dest"]) === "{{ postgres_database_env_file }}"
+  end
 
   defp find_task!(tasks, name) do
     case Enum.find(tasks, &(&1["name"] === name)) do

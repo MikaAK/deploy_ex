@@ -35,6 +35,8 @@
       set_fact:
         postgres_database_conf_dir: "/etc/postgresql/{{ postgres_database_version }}/main"
         postgres_database_data_dir: "/data/postgresql/{{ postgres_database_version }}/main"
+        # Outside /data/postgresql so the other-version check never sees it.
+        postgres_database_seed_dir: "/data/.postgresql-seed"
 
     - name: Check for a cluster already on /data for this major version
       stat:
@@ -69,7 +71,7 @@
         state: stopped
       when: not postgres_database_existing_cluster.stat.exists
 
-    - name: Create the data directory on /data
+    - name: Create the data directory parents on /data
       file:
         path: "{{ item }}"
         state: directory
@@ -79,16 +81,27 @@
       loop:
         - /data/postgresql
         - "/data/postgresql/{{ postgres_database_version }}"
-        - "{{ postgres_database_data_dir }}"
 
     # Only runs on first setup: the distro package just created an empty
     # cluster under /var/lib/postgresql; copy it onto /data. On a replacement
-    # instance /data already holds the cluster and this is skipped.
-    - name: Seed /data with the freshly created cluster
-      command: "cp -a /var/lib/postgresql/{{ postgres_database_version }}/main/. {{ postgres_database_data_dir }}/"
-      args:
-        creates: "{{ postgres_database_data_dir }}/PG_VERSION"
+    # instance /data already holds the cluster and this is skipped. The copy
+    # goes to a temporary directory on the same volume and is renamed into
+    # place only once complete, so an interrupted copy is never mistaken for
+    # a cluster; the next run deletes the partial copy and starts over.
+    - name: Remove a leftover seed copy from an interrupted run
+      file:
+        path: "{{ postgres_database_seed_dir }}"
+        state: absent
+      when: not postgres_database_existing_cluster.stat.exists
+
+    - name: Copy the new cluster to a temporary directory on /data
+      command: "cp -a /var/lib/postgresql/{{ postgres_database_version }}/main {{ postgres_database_seed_dir }}"
+      when: not postgres_database_existing_cluster.stat.exists
+
+    - name: Move the copied cluster into place
+      command: "mv -T {{ postgres_database_seed_dir }} {{ postgres_database_data_dir }}"
       register: postgres_database_seed
+      when: not postgres_database_existing_cluster.stat.exists
 
     - name: Point PostgreSQL at the data directory on /data
       lineinfile:
@@ -165,11 +178,24 @@
         fail_msg: "the SSM password must be alphanumeric to be used in the database URL"
       no_log: true
 
-    # Re-applies the password every run so the role always matches SSM.
+    # Names go into SQL and the URL; quotes or over-long names would break both.
+    - name: Check the database and role names
+      assert:
+        that:
+          - postgres_database_name is match('^[A-Za-z0-9_-]{1,63}$')
+          - postgres_database_user is match('^[A-Za-z0-9_-]{1,63}$')
+        fail_msg: "postgres_database_name and postgres_database_user must be 1-63 letters, digits, _ or -"
+
+    # Re-applies the password every run so the role always matches SSM. The
+    # SETs keep a failing statement, and so the password, out of the server log.
     - name: Create the app role and database
       command: runuser -u postgres -- psql -v ON_ERROR_STOP=1 -d postgres
       args:
         stdin: |
+          SET log_min_error_statement = panic;
+          SET log_statement = 'none';
+          SET log_min_duration_statement = -1;
+          SET log_min_duration_sample = -1;
           SELECT format('CREATE ROLE %I LOGIN', '{{ postgres_database_user }}')
             WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{{ postgres_database_user }}')\gexec
           ALTER ROLE "{{ postgres_database_user }}" WITH LOGIN PASSWORD '{{ postgres_database_password.stdout }}';
@@ -232,8 +258,10 @@
 
 # Instances whose app no longer has postgres_database.enabled lose the URL
 # file and drop-in on the next setup. PostgreSQL and the data on /data stay.
+# Runs only when the inventory set the variable to '' (instance has no
+# PostgresDatabase tag); an inventory without the variable skips it.
 - name: postgres_database cleanup
-  when: postgres_database_password_parameter | default('') == ''
+  when: postgres_database_password_parameter is defined and postgres_database_password_parameter == ''
   become: true
   block:
     - name: Remove the app's database URL drop-in
