@@ -384,6 +384,19 @@ mix terraform.drop                       # destroy infrastructure
 mix deploy_ex.full_drop                  # destroy + remove ./deploys + .github workflows + state bucket
 ```
 
+## Agent Skills
+
+deploy_ex ships agent skills (deploy, operate, debug, infrastructure, templates, OCI, and contributing) in `priv/skills/`, in the format the [`elixir_skills`](https://github.com/MikaAK/elixir_skills) package discovers. In a project that depends on deploy_ex:
+
+```elixir
+{:elixir_skills, "~> 0.2", only: :dev, runtime: false}
+```
+
+```bash
+mix skills.list      # deploy_ex shows up as deploy-ex
+mix skills.install   # links it into .claude/skills/elixir-skills (or your agent's dir)
+```
+
 ## Documentation
 
 The [`guides/`](guides/) folder is the canonical documentation:

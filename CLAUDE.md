@@ -29,6 +29,8 @@ No credo or dialyzer in this repo's deps — the gates are tests + clean compile
 
 `skills/` at the repo root is symlinks into `.claude/skills/` — add both when creating a skill.
 
+After changing or adding a skill, run `mix skills.build`. It copies `.claude/skills/` into `priv/skills/references/`, which ships the skills to projects that use the `elixir_skills` package. A new skill also needs a row in the `priv/skills/SKILL.md` router. `test/deploy_ex/skills_package_test.exs` fails until both are done.
+
 ## Docs
 
 - `guides/` — Diataxis layout: `tutorials/`, `how-to/`, `reference/`, `explanation/`. Update the matching guide when behavior changes.
