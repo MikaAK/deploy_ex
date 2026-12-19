@@ -1,0 +1,7 @@
+# Set from the instance's PostgresDatabase tag by the aws_ec2 inventory;
+# empty means this instance's app does not have postgres_database.enabled.
+postgres_database_password_parameter: ""
+postgres_database_aws_region: ""
+
+postgres_database_name: "{{ app_name }}"
+postgres_database_user: "{{ app_name }}"

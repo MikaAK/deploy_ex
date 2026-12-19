@@ -32,5 +32,7 @@ compose:
   qa_node_suffix: "'_qa' if (tags['QaNode'] | default('false')) == 'true' else ''"
   git_branch: tags['GitBranch'] | default('')
   instance_tag: tags['InstanceTag'] | default('')
+  postgres_database_password_parameter: tags['PostgresDatabase'] | default('')
+  postgres_database_aws_region: "'<%= DeployEx.Config.aws_region() %>'"
 
 

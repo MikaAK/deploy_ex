@@ -9,6 +9,7 @@
     - log_cleanup
     - pip3
     - awscli
+    - postgres_database
     - ipv6
     <%= unless @no_prometheus && @no_mimir do %>- prometheus_exporter
     <% end %>
