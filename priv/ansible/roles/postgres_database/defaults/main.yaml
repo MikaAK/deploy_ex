@@ -5,3 +5,9 @@ postgres_database_aws_region: ""
 
 postgres_database_name: "{{ app_name }}"
 postgres_database_user: "{{ app_name }}"
+
+# The app reads its database URL from this variable at runtime; the role
+# writes it to a root-only env file loaded by a drop-in on the app's unit.
+postgres_database_env_var: DATABASE_URL
+postgres_database_env_file: "/etc/deploy_ex/{{ app_name }}/postgres_database.env"
+postgres_database_app_dropin: "/etc/systemd/system/{{ app_name }}.service.d/postgres-database.conf"
