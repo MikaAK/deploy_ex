@@ -1,6 +1,12 @@
 letsencrypt_email: "admin@cheddarflow.com"
 letsencrypt_use_public_ip: false
 
+# systemd units restarted after a DNS-challenge renewal deploys a new cert, so
+# they re-read it. Defaults to this app's own unit; list more units (in
+# group_vars) when one host serves several TLS apps.
+letsencrypt_restart_units:
+  - "{{ app_name }}"
+
 # Certificate renewal cadence. QA nodes run shorter-lived certs and are stopped
 # and restarted often, so they need to check far more frequently than prod.
 # The DNS-challenge (prod/domain) path issues 90-day certs and a daily check is

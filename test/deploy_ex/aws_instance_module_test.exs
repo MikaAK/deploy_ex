@@ -64,5 +64,25 @@ defmodule DeployEx.AwsInstanceModuleTest do
       assert message =~ "var.instance_availability_zone"
       assert message =~ "var.subnet_ids"
     end
+
+    # Terraform 1.10 and OpenTofu 1.13 evaluate error_message even when the
+    # condition holds, and fail the plan on a null interpolation. The AZ is
+    # null for every app that does not pin one.
+    # coalesce(az, "") is no fix: coalesce fails when every argument is null
+    # or empty.
+    test "the error message never interpolates the AZ without a null guard" do
+      instance_body = read_main_tf() |> ec2_instance_resource_body()
+      assert [message] = extract_error_message(instance_body)
+
+      assert message =~ ~s|${var.instance_availability_zone == null ? "" : var.instance_availability_zone}|
+      refute message =~ "${var.instance_availability_zone}"
+    end
+
+    test "the condition is unchanged: skip when unpinned, else require a subnet in that AZ" do
+      instance_body = read_main_tf() |> ec2_instance_resource_body()
+
+      assert instance_body =~
+               "condition = var.instance_availability_zone == null ? true : length(data.aws_subnets.az_specific[0].ids) > 0"
+    end
   end
 end

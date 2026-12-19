@@ -77,7 +77,7 @@ jobs:
         working-directory: ./deploys
         run: |
           # Run ansible.setup with --only for each app that has incomplete nodes
-<%= for app_name <- app_names do %>          if echo "${{ steps.app_names.outputs.app_names }}" | grep -q "<%= app_name %>"; then
+<%= for app_name <- @app_names do %>          if echo "${{ steps.app_names.outputs.app_names }}" | grep -q "<%= app_name %>"; then
             echo "Running setup for <%= app_name %>..."
             mix ansible.setup --only <%= app_name %>
           fi
