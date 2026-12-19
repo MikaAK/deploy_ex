@@ -62,21 +62,33 @@ Ansible (the `postgres_database` role in every app's setup playbook, skipped on 
 - Sets `listen_addresses = 'localhost'`. Debian's default `pg_hba.conf` already allows only local socket and loopback connections, with a password for TCP.
 - Adds a systemd drop-in so Postgres starts only after `/data` is mounted.
 - Reads the password from SSM and creates the role and database (both named after the app) if they are missing. It re-applies the password on every run, so the role always matches SSM.
+- Writes `DATABASE_URL=ecto://<app>:<password>@localhost/<app>` to `/etc/deploy_ex/<app>/postgres_database.env` (root only, mode 0600). It loads that file into the app's systemd unit through a drop-in, `/etc/systemd/system/<app>.service.d/postgres-database.conf`, and restarts the app if the file changed and the app is running.
 
-Override the names with `postgres_database_name` / `postgres_database_user` in `group_vars` if needed.
+Override the names with `postgres_database_name` / `postgres_database_user`, and the variable name with `postgres_database_env_var` (default `DATABASE_URL`), in `group_vars` if needed.
 
 ## Give the app its DATABASE_URL
 
-Same as with RDS: you put the URL in the `__DEPLOY_EX__DATABASE_URL` GitHub secret (see [Deploying Releases](deploying_releases.md#secrets-convention)). The host is `localhost`:
+The role gives the app its URL at runtime. The app's systemd unit gets `DATABASE_URL=ecto://<app>:<password>@localhost/<app>` from a root-only env file, so an app that reads it in `config/runtime.exs` needs no other setup:
+
+```elixir
+# config/runtime.exs
+config :my_app, MyApp.Repo, url: System.fetch_env!("DATABASE_URL")
+```
+
+Things to know:
+
+- **The URL exists only after `ansible.setup` has run** on the instance. This is the same moment the database itself appears. Until then, including on a freshly replaced instance, the app has no `DATABASE_URL` and cannot connect.
+- **Deploys keep it.** The URL lives in a systemd drop-in. `ansible.deploy` and the instance's boot script rewrite only the main unit file, so they leave the drop-in alone. Nothing needs to change in CI.
+- **If a build-time `DATABASE_URL` also exists** (for example a `__DEPLOY_EX__DATABASE_URL` secret read in `config/config.exs` or `config/prod.exs`), whichever config the app reads last wins. `config/runtime.exs` runs at boot, after the compile-time config, so a `runtime.exs` that reads `DATABASE_URL` uses the instance's value. A URL read only at compile time is baked into the release, and the instance's value is ignored. Set it in one place only.
+- **The password is alphanumeric.** Terraform generates it without special characters, and the role refuses any other SSM value, so the URL needs no encoding.
+- **Turning the option off** removes the env file and the drop-in on the next `ansible.setup`. After that, the app no longer gets the URL. PostgreSQL stays installed and the data stays on `/data`. Remove them by hand if you no longer need them.
+
+To read the password yourself:
 
 ```bash
 aws ssm get-parameter --with-decryption \
   --name /deploy_ex/<env>/<project>/<app>/postgres_password \
   --query Parameter.Value --output text
-```
-
-```
-ecto://<app>:<password>@localhost/<app>
 ```
 
 The password is never written to a committed file.
@@ -161,7 +173,7 @@ This runbook has been checked against the Terraform and Ansible code only. It ha
 
    If the role stops with "/data is not mounted", the volume attached after cloud-init stopped waiting for it (120 s). Run `/usr/local/sbin/prepare-ebs-volume.sh` on the instance, then run setup again.
 
-   The role finds the cluster on `/data` and uses it. It re-applies the password from SSM, so the restored role matches the current password. Postgres replays its WAL on start, as after a power loss. The app connects on its next restart.
+   The role finds the cluster on `/data` and uses it. It also writes the app's `DATABASE_URL` drop-in again. It re-applies the password from SSM, so the restored role matches the current password. Postgres replays its WAL on start, as after a power loss. The app connects on its next restart.
 
 8. **Check the data,** for example with `psql` on the instance (`sudo -u postgres psql my_app`). If the restore is wrong, repeat from step 3 with the snapshot from step 2.
 
