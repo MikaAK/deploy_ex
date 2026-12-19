@@ -180,11 +180,65 @@ variable "<%= @app_name %>_project" {
       })))
     }))
 
+    # Runs PostgreSQL on this app's own instance instead of RDS. Needs
+    # ebs.enable_secondary = true (the database lives on the /data volume)
+    # and a single, non-autoscaled instance.
+    postgres_database = optional(object({
+      enabled                  = optional(bool, false)
+      snapshot_interval_hours  = optional(number, 24)
+      snapshot_retention_count = optional(number, 7)
+    }))
+
     app_port       = optional(number)
     use_latest_ami = optional(bool)
 
     tags = optional(map(string))
   }))
+
+  validation {
+    condition = alltrue([
+      for project in values(var.<%= @app_name %>_project) :
+      try(project.postgres_database.enabled, false) != true || try(project.ebs.enable_secondary, false) == true
+    ])
+    error_message = "postgres_database.enabled requires ebs.enable_secondary = true, so the database lives on the /data volume that outlives the instance."
+  }
+
+  validation {
+    condition = alltrue([
+      for project in values(var.<%= @app_name %>_project) :
+      try(project.postgres_database.enabled, false) != true || (
+        coalesce(try(project.instance_count, null), 1) == 1 &&
+        try(project.autoscaling.enable, false) != true
+      )
+    ])
+    error_message = "postgres_database.enabled requires a single instance: instance_count must be 1 and autoscaling must be off."
+  }
+
+  validation {
+    condition = alltrue([
+      for project in values(var.<%= @app_name %>_project) :
+      # HCL's || does not short-circuit, so read the field through try().
+      contains(range(1, 1001), try(project.postgres_database.snapshot_retention_count, 7))
+    ])
+    error_message = "postgres_database.snapshot_retention_count must be a whole number from 1 to 1000."
+  }
+
+  validation {
+    condition = alltrue([
+      for project in values(var.<%= @app_name %>_project) :
+      contains([1, 2, 3, 4, 6, 8, 12, 24], try(project.postgres_database.snapshot_interval_hours, 24))
+    ])
+    error_message = "postgres_database.snapshot_interval_hours must be one of 1, 2, 3, 4, 6, 8, 12 or 24."
+  }
+
+  # A saved AMI would carry the database URL and a copy of /data.
+  validation {
+    condition = alltrue([
+      for project in values(var.<%= @app_name %>_project) :
+      try(project.postgres_database.enabled, false) != true || try(project.use_latest_ami, false) != true
+    ])
+    error_message = "postgres_database.enabled cannot be combined with use_latest_ami: instances running Postgres do not save AMIs."
+  }
 
   default = {
 <%= @terraform_sentry_variables %>

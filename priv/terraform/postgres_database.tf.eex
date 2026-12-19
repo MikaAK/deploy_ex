@@ -1,0 +1,142 @@
+### On-instance PostgreSQL ###
+##############################
+# Apps with postgres_database.enabled = true run PostgreSQL on their own
+# instance (installed by the postgres_database Ansible role) instead of RDS.
+# Nothing in this file is created for apps without it.
+
+locals {
+  postgres_database_projects = {
+    for key, project in var.<%= @app_name %>_project : key => project
+    if try(project.postgres_database.enabled, false) == true
+  }
+
+  # The instance role can already read /deploy_ex/<env>/* (see iam.tf).
+  postgres_database_password_parameters = {
+    for key, project in local.postgres_database_projects :
+    key => "/deploy_ex/${var.environment}/${var.project_name}/${key}/postgres_password"
+  }
+
+  # The PostgresDatabase tag tells Ansible which instances get the role and
+  # where their password lives; it is also what the snapshot policy targets.
+  postgres_database_instance_tags = {
+    for key, project in var.<%= @app_name %>_project :
+    key => contains(keys(local.postgres_database_projects), key) ? {
+      PostgresDatabase = local.postgres_database_password_parameters[key]
+    } : {}
+  }
+}
+
+resource "random_password" "postgres_database" {
+  for_each = local.postgres_database_projects
+
+  length  = 32
+  special = false
+}
+
+resource "aws_ssm_parameter" "postgres_database_password" {
+  for_each = local.postgres_database_projects
+
+  name        = local.postgres_database_password_parameters[each.key]
+  description = "PostgreSQL password for ${each.value.name} in ${var.environment}"
+  type        = "SecureString"
+  value       = random_password.postgres_database[each.key].result
+
+  tags = {
+    Name        = "${each.value.name} Postgres Password"
+    Group       = var.resource_group
+    Environment = var.environment
+    ManagedBy   = "DeployEx"
+    Vendor      = "Postgres"
+    Type        = "Database"
+  }
+}
+
+### Daily EBS snapshots of the /data volume ###
+###############################################
+
+resource "aws_iam_role" "postgres_database_snapshots" {
+  count = length(local.postgres_database_projects) > 0 ? 1 : 0
+
+  # IAM role names are limited to 64 characters; shorten the project part.
+  name = "${substr("deploy-ex-pg-snapshots-${var.project_name}", 0, 63 - length(var.environment))}-${var.environment}"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Action = "sts:AssumeRole"
+      Effect = "Allow"
+      Principal = {
+        Service = "dlm.amazonaws.com"
+      }
+    }]
+  })
+
+  tags = {
+    Name        = "deploy-ex-pg-snapshots-role"
+    Group       = var.resource_group
+    Environment = var.environment
+    ManagedBy   = "DeployEx"
+    Type        = "Shared"
+  }
+}
+
+resource "aws_iam_role_policy_attachment" "postgres_database_snapshots" {
+  count = length(local.postgres_database_projects) > 0 ? 1 : 0
+
+  role       = aws_iam_role.postgres_database_snapshots[0].name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSDataLifecycleManagerServiceRole"
+}
+
+resource "aws_dlm_lifecycle_policy" "postgres_database_snapshots" {
+  for_each = local.postgres_database_projects
+
+  # DLM descriptions allow only letters, digits, spaces, _ and -.
+  description        = replace("${each.value.name} Postgres data volume snapshots ${var.environment}", "/[^0-9A-Za-z _-]/", "")
+  execution_role_arn = aws_iam_role.postgres_database_snapshots[0].arn
+  state              = "ENABLED"
+
+  policy_details {
+    resource_types = ["INSTANCE"]
+
+    target_tags = {
+      PostgresDatabase = local.postgres_database_password_parameters[each.key]
+    }
+
+    # Postgres keeps its WAL on the same volume, so a crash-consistent
+    # snapshot of /data restores like a server that lost power.
+    parameters {
+      exclude_boot_volume = true
+    }
+
+    schedule {
+      name      = "postgres-data"
+      copy_tags = true
+
+      create_rule {
+        interval      = each.value.postgres_database.snapshot_interval_hours
+        interval_unit = "HOURS"
+        times         = ["03:00"]
+      }
+
+      retain_rule {
+        count = each.value.postgres_database.snapshot_retention_count
+      }
+    }
+  }
+
+  tags = {
+    Name        = "${each.value.name} Postgres Snapshots"
+    Group       = var.resource_group
+    Environment = var.environment
+    ManagedBy   = "DeployEx"
+    Vendor      = "Postgres"
+    Type        = "Database"
+  }
+}
+
+output "postgres_databases" {
+  description = "SSM parameter holding each on-instance Postgres password"
+  value = { for key in sort(keys(local.postgres_database_projects)) : key => {
+    "password_parameter" : local.postgres_database_password_parameters[key]
+  } }
+}

@@ -1,0 +1,355 @@
+# The aws_ec2 inventory sets postgres_database_password_parameter from the
+# instance's PostgresDatabase tag. An inventory generated before this role
+# existed does not, and the role would be skipped without a word.
+- name: Refuse to skip Postgres when the inventory is out of date
+  fail:
+    msg: >-
+      This instance has the PostgresDatabase tag, but the inventory does not
+      set postgres_database_password_parameter. Regenerate the Ansible files
+      with mix ansible.build (including aws_ec2.yaml) and run setup again.
+  when: postgres_database_password_parameter is not defined and (tags | default({})).PostgresDatabase is defined
+
+- name: postgres_database
+  when: postgres_database_password_parameter | default('') != ''
+  become: true
+  block:
+    # The database must live on the /data EBS volume, which is a separate
+    # Terraform resource and survives instance replacement. Never fall back
+    # to the root volume, which is deleted with the instance.
+    - name: Check that /data is a mounted volume
+      command: mountpoint -q /data
+      register: postgres_database_data_mount
+      changed_when: false
+      failed_when: false
+
+    - name: Refuse to run without the /data volume
+      fail:
+        msg: "/data is not mounted; postgres_database needs ebs.enable_secondary = true on this app"
+      when: postgres_database_data_mount.rc != 0
+
+    - name: Install PostgreSQL from the distro
+      apt:
+        name: postgresql
+        state: present
+        update_cache: true
+
+    - name: Find the installed PostgreSQL major version
+      shell: ls /usr/lib/postgresql | sort -V | tail -n 1
+      register: postgres_database_version_result
+      changed_when: false
+
+    - name: Set the PostgreSQL major version
+      set_fact:
+        postgres_database_version: "{{ postgres_database_version_result.stdout }}"
+
+    - name: Set PostgreSQL paths
+      set_fact:
+        postgres_database_conf_dir: "/etc/postgresql/{{ postgres_database_version }}/main"
+        postgres_database_data_dir: "/data/postgresql/{{ postgres_database_version }}/main"
+        # Outside /data/postgresql so the other-version check never sees it.
+        postgres_database_seed_dir: "/data/.postgresql-seed"
+
+    - name: Check for a cluster already on /data for this major version
+      stat:
+        path: "{{ postgres_database_data_dir }}/PG_VERSION"
+      register: postgres_database_existing_cluster
+
+    - name: Look for clusters of other major versions on /data
+      find:
+        paths: /data/postgresql
+        patterns: PG_VERSION
+        recurse: true
+        depth: 3
+      register: postgres_database_other_clusters
+      when: not postgres_database_existing_cluster.stat.exists
+
+    # A new major version would otherwise start an empty cluster next to the
+    # old data, and the app would come up against an empty database.
+    - name: Refuse to start an empty cluster beside data from another major version
+      fail:
+        msg: >-
+          /data/postgresql holds a cluster from another PostgreSQL major version
+          ({{ postgres_database_other_clusters.files | map(attribute='path') | join(', ') }})
+          but this image has PostgreSQL {{ postgres_database_version }}. This role
+          does not upgrade clusters. Boot an image with the old major version, or
+          move the data with pg_dump on the old version and a restore into a new
+          cluster; see the on-instance Postgres guide.
+      when:
+        - not postgres_database_existing_cluster.stat.exists
+        - postgres_database_other_clusters.matched > 0
+
+    # The postgres user's UID can differ on an image built later. A cluster
+    # owned by another UID is not running (Postgres refuses to start on it).
+    - name: Check who owns the cluster on /data
+      stat:
+        path: "{{ postgres_database_data_dir }}"
+      register: postgres_database_data_dir_owner
+      when: postgres_database_existing_cluster.stat.exists
+
+    - name: Give the cluster on /data to the postgres user
+      file:
+        path: /data/postgresql
+        owner: postgres
+        group: postgres
+        recurse: true
+      when:
+        - postgres_database_existing_cluster.stat.exists
+        # pw_name is missing when the files' UID has no user on this image.
+        - (postgres_database_data_dir_owner.stat.pw_name | default('')) != 'postgres'
+
+    - name: Stop PostgreSQL before moving the new cluster onto /data
+      systemd:
+        name: "postgresql@{{ postgres_database_version }}-main"
+        state: stopped
+      when: not postgres_database_existing_cluster.stat.exists
+
+    - name: Create the data directory parents on /data
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: "0700"
+      loop:
+        - /data/postgresql
+        - "/data/postgresql/{{ postgres_database_version }}"
+
+    # Only runs on first setup: the distro package just created an empty
+    # cluster under /var/lib/postgresql; copy it onto /data. On a replacement
+    # instance /data already holds the cluster and this is skipped. The copy
+    # goes to a temporary directory on the same volume and is renamed into
+    # place only once complete, so an interrupted copy is never mistaken for
+    # a cluster; the next run deletes the partial copy and starts over.
+    - name: Remove a leftover seed copy from an interrupted run
+      file:
+        path: "{{ postgres_database_seed_dir }}"
+        state: absent
+      when: not postgres_database_existing_cluster.stat.exists
+
+    - name: Copy the new cluster to a temporary directory on /data
+      command: "cp -a /var/lib/postgresql/{{ postgres_database_version }}/main {{ postgres_database_seed_dir }}"
+      when: not postgres_database_existing_cluster.stat.exists
+
+    - name: Move the copied cluster into place
+      command: "mv -T {{ postgres_database_seed_dir }} {{ postgres_database_data_dir }}"
+      register: postgres_database_seed
+      when: not postgres_database_existing_cluster.stat.exists
+
+    - name: Point PostgreSQL at the data directory on /data
+      lineinfile:
+        path: "{{ postgres_database_conf_dir }}/postgresql.conf"
+        regexp: '^#?data_directory\s*='
+        line: "data_directory = '{{ postgres_database_data_dir }}'"
+      register: postgres_database_data_dir_conf
+
+    - name: Listen on localhost only
+      lineinfile:
+        path: "{{ postgres_database_conf_dir }}/postgresql.conf"
+        regexp: '^#?listen_addresses\s*='
+        line: "listen_addresses = 'localhost'"
+      register: postgres_database_listen_conf
+
+    - name: Create the PostgreSQL systemd drop-in directory
+      file:
+        path: /etc/systemd/system/postgresql@.service.d
+        state: directory
+        mode: "0755"
+
+    - name: Start PostgreSQL only once /data is mounted
+      copy:
+        dest: /etc/systemd/system/postgresql@.service.d/deploy-ex-data.conf
+        content: |
+          [Unit]
+          RequiresMountsFor=/data
+        mode: "0644"
+      register: postgres_database_mount_dropin
+
+    - name: Restart PostgreSQL to apply the configuration
+      systemd:
+        name: "postgresql@{{ postgres_database_version }}-main"
+        state: restarted
+        daemon_reload: true
+      when: >-
+        postgres_database_seed.changed or
+        postgres_database_data_dir_conf.changed or
+        postgres_database_listen_conf.changed or
+        postgres_database_mount_dropin.changed
+
+    - name: Start PostgreSQL on boot
+      systemd:
+        name: "postgresql@{{ postgres_database_version }}-main"
+        state: started
+        enabled: true
+
+    - name: Wait for PostgreSQL to accept connections
+      command: runuser -u postgres -- pg_isready
+      register: postgres_database_ready
+      until: postgres_database_ready.rc == 0
+      retries: 30
+      delay: 2
+      changed_when: false
+
+    # A run interrupted after the config edits but before the restart leaves
+    # the server on Debian's default cluster in /var/lib; the next run would
+    # see no change and write the database there. Check what is running.
+    - name: Read the running data directory
+      command: runuser -u postgres -- psql -tAc "SHOW data_directory"
+      register: postgres_database_running_dir
+      changed_when: false
+
+    - name: Restart PostgreSQL on the /data cluster
+      systemd:
+        name: "postgresql@{{ postgres_database_version }}-main"
+        state: restarted
+        daemon_reload: true
+      when: postgres_database_running_dir.stdout != postgres_database_data_dir
+
+    - name: Wait for PostgreSQL after the restart
+      command: runuser -u postgres -- pg_isready
+      register: postgres_database_ready_after
+      until: postgres_database_ready_after.rc == 0
+      retries: 30
+      delay: 2
+      changed_when: false
+
+    - name: Read the running data directory again
+      command: runuser -u postgres -- psql -tAc "SHOW data_directory"
+      register: postgres_database_running_dir_after
+      changed_when: false
+
+    - name: Refuse to continue unless PostgreSQL runs from /data
+      assert:
+        that:
+          - postgres_database_running_dir_after.stdout == postgres_database_data_dir
+        fail_msg: "PostgreSQL runs from {{ postgres_database_running_dir_after.stdout }}, not {{ postgres_database_data_dir }}"
+
+    - name: Read the database password from SSM
+      command: >-
+        aws ssm get-parameter
+        --region {{ postgres_database_aws_region }}
+        --name {{ postgres_database_password_parameter }}
+        --with-decryption
+        --query Parameter.Value
+        --output text
+      register: postgres_database_password
+      changed_when: false
+      no_log: true
+
+    # The URL below embeds the password unencoded; Terraform generates it
+    # alphanumeric, and this stops a hand-edited SSM value from breaking it.
+    - name: Check the password is URL-safe
+      assert:
+        that:
+          - postgres_database_password.stdout is match('^[A-Za-z0-9]+$')
+        fail_msg: "the SSM password must be alphanumeric to be used in the database URL"
+      no_log: true
+
+    # Names go into SQL and the URL; quotes or over-long names would break both.
+    - name: Check the database and role names
+      assert:
+        that:
+          - postgres_database_name is match('^[A-Za-z0-9_-]{1,63}$')
+          - postgres_database_user is match('^[A-Za-z0-9_-]{1,63}$')
+        fail_msg: "postgres_database_name and postgres_database_user must be 1-63 letters, digits, _ or -"
+
+    # Re-applies the password every run so the role always matches SSM. The
+    # SETs keep a failing statement, and so the password, out of the server log.
+    - name: Create the app role and database
+      command: runuser -u postgres -- psql -v ON_ERROR_STOP=1 -d postgres
+      args:
+        stdin: |
+          SET log_min_error_statement = panic;
+          SET log_statement = 'none';
+          SET log_min_duration_statement = -1;
+          SELECT format('CREATE ROLE %I LOGIN', '{{ postgres_database_user }}')
+            WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{{ postgres_database_user }}')\gexec
+          ALTER ROLE "{{ postgres_database_user }}" WITH LOGIN PASSWORD '{{ postgres_database_password.stdout }}';
+          SELECT format('CREATE DATABASE %I OWNER %I', '{{ postgres_database_name }}', '{{ postgres_database_user }}')
+            WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '{{ postgres_database_name }}')\gexec
+      register: postgres_database_sql
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    # no_log above hides psql's error; show it here with the password masked.
+    - name: Report why the role or database could not be created
+      fail:
+        msg: "{{ postgres_database_sql.stderr | replace(postgres_database_password.stdout, '********') }}"
+      when: postgres_database_sql.rc != 0
+
+    - name: Create the app's env file directory
+      file:
+        path: "{{ postgres_database_env_file | dirname }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Write the app's database URL
+      copy:
+        dest: "{{ postgres_database_env_file }}"
+        content: "{{ postgres_database_env_var }}=ecto://{{ postgres_database_user }}:{{ postgres_database_password.stdout }}@localhost/{{ postgres_database_name }}\n"
+        owner: root
+        group: root
+        mode: "0600"
+      register: postgres_database_env_file_result
+      no_log: true
+
+    - name: Create the app's systemd drop-in directory
+      file:
+        path: "{{ postgres_database_app_dropin | dirname }}"
+        state: directory
+        mode: "0755"
+
+    # A drop-in survives deploy_node and cloud-init rewriting the main unit.
+    # The ordering keeps the app from starting before the cluster is up.
+    - name: Load the database URL into the app's systemd unit
+      copy:
+        dest: "{{ postgres_database_app_dropin }}"
+        content: "[Unit]\nAfter=postgresql@{{ postgres_database_version }}-main.service\nWants=postgresql@{{ postgres_database_version }}-main.service\n\n[Service]\nEnvironmentFile={{ postgres_database_env_file }}\n"
+        mode: "0644"
+      register: postgres_database_app_dropin_result
+
+    - name: Reload systemd units
+      systemd:
+        daemon_reload: true
+      when: postgres_database_env_file_result.changed or postgres_database_app_dropin_result.changed
+
+    - name: Check whether the app is running
+      command: "systemctl is-active {{ app_name }}"
+      register: postgres_database_app_state
+      changed_when: false
+      failed_when: false
+
+    - name: Restart the app to pick up the database URL
+      systemd:
+        name: "{{ app_name }}"
+        state: restarted
+        daemon_reload: true
+      when: >-
+        (postgres_database_env_file_result.changed or postgres_database_app_dropin_result.changed)
+        and postgres_database_app_state.stdout == 'active'
+
+# Instances whose app no longer has postgres_database.enabled lose the URL
+# file and drop-in on the next setup. PostgreSQL and the data on /data stay.
+# Runs only when the inventory set the variable to '' (instance has no
+# PostgresDatabase tag); an inventory without the variable skips it.
+- name: postgres_database cleanup
+  when: postgres_database_password_parameter is defined and postgres_database_password_parameter == ''
+  become: true
+  block:
+    - name: Remove the app's database URL drop-in
+      file:
+        path: "{{ postgres_database_app_dropin }}"
+        state: absent
+      register: postgres_database_dropin_removed
+
+    - name: Remove the app's database URL env file
+      file:
+        path: "{{ postgres_database_env_file }}"
+        state: absent
+
+    - name: Reload systemd units after removing the drop-in
+      systemd:
+        daemon_reload: true
+      when: postgres_database_dropin_removed.changed

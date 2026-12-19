@@ -11,6 +11,8 @@ defmodule DeployEx.PrivRendererMimirTest do
   # baseline_group_vars_all.yaml: re-captured the same run — the loki/prometheus/sentry
   # URL defaults are all FILL_IN_AFTER_FIRST_APPLY placeholders (DHCP).
   # Both are the byte-identical baseline that `--no-mimir` must reproduce exactly.
+  # baseline_variables.tf: postgres_database option + its two validations added to the
+  # <app>_project variable when that option landed (template delta applied verbatim).
   @fixtures_dir Path.expand("../support/fixtures/mimir", __DIR__)
   @baseline_variables_tf File.read!(Path.join(@fixtures_dir, "baseline_variables.tf"))
   @baseline_group_vars File.read!(Path.join(@fixtures_dir, "baseline_group_vars_all.yaml"))

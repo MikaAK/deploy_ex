@@ -1,6 +1,6 @@
 # How to Dump and Restore Databases
 
-Database operations use SSH tunnels through a jump server to access RDS.
+Database operations use SSH tunnels through a jump server to access RDS. For Postgres running on an app's own instance, see [On-Instance Postgres](on_instance_postgres.md).
 
 ## Dump
 
