@@ -113,11 +113,11 @@
 | `ex_aws_ec2` | ~> 2.0 | EC2 |
 | `ex_aws_rds` | ~> 2.0 | RDS |
 | `ex_aws_dynamo` | ~> 4.2 | DynamoDB |
-| `ex_aws_elastic_load_balancing` | ~> 3.0 | ELB / ALB |
+| `ex_aws_elastic_load_balancing` | ~> 2.2 or ~> 3.0 | ELB / ALB |
 | `jason` | ~> 1.3 | JSON encode/decode |
 | `error_message` | ~> 0.2 | `%ErrorMessage{}` structured errors |
 | `req` | ~> 0.3 | HTTP client (Grafana, IpFinder) |
-| `hackney` | ~> 1.18 | HTTP adapter for ExAws |
+| `hackney` | ~> 1.18 or ~> 4.0 | HTTP adapter for ExAws |
 | `sweet_xml` | ~> 0.7 | XPath XML extraction |
 | `elixir_xml_to_map` | ~> 3.0 | XML to map for AWS responses |
 | `exexec` | ~> 0.2 | Interactive PTY commands |
