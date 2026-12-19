@@ -104,6 +104,21 @@ defmodule DeployEx.PostgresDatabaseTest do
       assert resources =~ "count = each.value.postgres_database.snapshot_retention_count"
     end
 
+    test "uses only EBS snapshot parameters, not the AMI-only no_reboot", %{default_dir: dir} do
+      refute read_rendered(dir, "terraform/postgres_database.tf") =~ "no_reboot"
+    end
+
+    test "keeps the DLM role name within 64 characters and the description to DLM's characters",
+         %{default_dir: dir} do
+      resources = read_rendered(dir, "terraform/postgres_database.tf")
+
+      assert resources =~
+               ~S|name = "${substr("deploy-ex-pg-snapshots-${var.project_name}", 0, 63 - length(var.environment))}-${var.environment}"|
+
+      assert resources =~ ~S|description        = replace("${each.value.name} Postgres data volume snapshots ${var.environment}", "/[^0-9A-Za-z _-]/", "")|
+      refute resources =~ ~s(name      = "daily")
+    end
+
     test "snapshots at the app's configured interval", %{default_dir: dir} do
       resources = read_rendered(dir, "terraform/postgres_database.tf")
 
@@ -261,12 +276,85 @@ defmodule DeployEx.PostgresDatabaseTest do
       for setting <- [
             "SET log_min_error_statement = panic;",
             "SET log_statement = 'none';",
-            "SET log_min_duration_statement = -1;",
-            "SET log_min_duration_sample = -1;"
+            "SET log_min_duration_statement = -1;"
           ] do
         assert {setting_at, _} = :binary.match(sql, setting)
         assert setting_at < alter_at
       end
+    end
+
+    test "uses only settings that exist before PostgreSQL 13" do
+      sql = find_task!(enabled_block_tasks(), "Create the app role and database")["args"]["stdin"]
+
+      refute sql =~ "log_min_duration_sample"
+    end
+
+    test "shows why the SQL failed, with the password masked" do
+      tasks = enabled_block_tasks()
+      sql_task = find_task!(tasks, "Create the app role and database")
+      report = find_task!(tasks, "Report why the role or database could not be created")
+
+      assert sql_task["register"] === "postgres_database_sql"
+      assert sql_task["failed_when"] === false
+      assert report["when"] === "postgres_database_sql.rc != 0"
+
+      assert report["fail"]["msg"] ===
+               "{{ postgres_database_sql.stderr | replace(postgres_database_password.stdout, '********') }}"
+
+      assert task_index(tasks, sql_task) + 1 === task_index(tasks, report)
+    end
+
+    test "makes sure the running server uses the /data cluster before any SQL" do
+      tasks = enabled_block_tasks()
+      read = find_task!(tasks, "Read the running data directory")
+      restart = find_task!(tasks, "Restart PostgreSQL on the /data cluster")
+      reread = find_task!(tasks, "Read the running data directory again")
+      check = find_task!(tasks, "Refuse to continue unless PostgreSQL runs from /data")
+      sql = find_task!(tasks, "Create the app role and database")
+
+      assert read["command"] === ~s(runuser -u postgres -- psql -tAc "SHOW data_directory")
+      assert restart["when"] === "postgres_database_running_dir.stdout != postgres_database_data_dir"
+      assert restart["systemd"]["state"] === "restarted"
+      assert check["assert"]["that"] === ["postgres_database_running_dir_after.stdout == postgres_database_data_dir"]
+
+      order = Enum.map([read, restart, reread, check, sql], &task_index(tasks, &1))
+      assert order === Enum.sort(order)
+    end
+
+    test "gives an existing cluster to the postgres user when its owner differs" do
+      tasks = enabled_block_tasks()
+      owner = find_task!(tasks, "Check who owns the cluster on /data")
+      chown = find_task!(tasks, "Give the cluster on /data to the postgres user")
+
+      assert owner["stat"]["path"] === "{{ postgres_database_data_dir }}"
+
+      assert chown["file"] === %{
+               "path" => "/data/postgresql",
+               "owner" => "postgres",
+               "group" => "postgres",
+               "recurse" => true
+             }
+
+      assert chown["when"] === [
+               "postgres_database_existing_cluster.stat.exists",
+               "(postgres_database_data_dir_owner.stat.pw_name | default('')) != 'postgres'"
+             ]
+
+      assert task_index(tasks, chown) < task_index(tasks, find_task!(tasks, "Point PostgreSQL at the data directory on /data"))
+    end
+
+    test "does not tell the operator to run pg_upgradecluster" do
+      refute role_tasks() =~ "pg_upgradecluster"
+      assert role_tasks() =~ "pg_dump"
+    end
+
+    test "fails instead of skipping when the inventory is older than the instance tag" do
+      [stale | _] = role_tasks_yaml()
+
+      assert stale["name"] === "Refuse to skip Postgres when the inventory is out of date"
+      assert stale["when"] ===
+               "postgres_database_password_parameter is not defined and (tags | default({})).PostgresDatabase is defined"
+      assert stale["fail"]["msg"] =~ "mix ansible.build"
     end
 
     test "refuses role and database names that are not plain identifiers" do
@@ -300,12 +388,37 @@ defmodule DeployEx.PostgresDatabaseTest do
   end
 
   describe "save_ami role" do
-    test "never bakes an AMI of an instance that runs Postgres" do
-      [save_ami] = YamlElixir.read_from_file!(Path.join(@role_dir, "../save_ami/tasks/main.yaml"))
+    test "upgrade_priv offers the role, the .tf and the inventory change to a project with older ./deploys" do
+      {:ok, upstream} = DeployEx.PrivRenderer.render_to_temp()
+      user = Path.join(System.tmp_dir!(), "pg_upgrade_priv_#{System.unique_integer([:positive])}")
+      on_exit(fn -> File.rm_rf!(upstream) && File.rm_rf!(user) end)
+
+      File.cp_r!(upstream, user)
+      File.rm_rf!(Path.join(user, "ansible/roles/postgres_database"))
+      File.rm!(Path.join(user, "terraform/postgres_database.tf"))
+
+      inventory = Path.join(user, "ansible/aws_ec2.yaml")
+      old_inventory = inventory |> File.read!() |> String.split("\n") |> Enum.reject(&(&1 =~ "postgres_database")) |> Enum.join("\n")
+      File.write!(inventory, old_inventory)
+
+      assert {:ok, actions} = DeployEx.ChangePlanner.plan(upstream, user)
+
+      assert {:new, "ansible/roles/postgres_database/tasks/main.yaml"} in actions
+      assert {:new, "ansible/roles/postgres_database/defaults/main.yaml"} in actions
+      assert {:new, "terraform/postgres_database.tf"} in actions
+      assert {:update, "ansible/aws_ec2.yaml", "ansible/aws_ec2.yaml"} in actions
+    end
+
+    test "never bakes an AMI of an instance that runs Postgres or still has a cluster on /data" do
+      [check, save_ami] = YamlElixir.read_from_file!(Path.join(@role_dir, "../save_ami/tasks/main.yaml"))
+
+      assert check["stat"]["path"] === "/data/postgresql"
+      assert check["register"] === "save_ami_postgres_data"
 
       assert save_ami["when"] ===
                "(save_ami_enabled | default(true)) and not (qa_node | default(false)) " <>
-                 "and (postgres_database_password_parameter | default('')) == ''"
+                 "and (postgres_database_password_parameter | default('')) == '' " <>
+                 "and not save_ami_postgres_data.stat.exists"
     end
   end
 
@@ -378,10 +491,16 @@ defmodule DeployEx.PostgresDatabaseTest do
                "Check the password is URL-safe",
                "Create the app role and database",
                "Read the database password from SSM",
+               "Report why the role or database could not be created",
                "Write the app's database URL"
              ]
 
-      assert Enum.all?(touching, &(&1["no_log"] === true))
+      # The failure report shows stderr, so it masks the password instead.
+      {[report], logged} =
+        Enum.split_with(touching, &(&1["name"] === "Report why the role or database could not be created"))
+
+      assert report["fail"]["msg"] =~ "replace(postgres_database_password.stdout, '********')"
+      assert Enum.all?(logged, &(&1["no_log"] === true))
     end
 
     test "only cleans up when the inventory explicitly says the tag is absent", %{defaults: defaults} do

@@ -1,3 +1,14 @@
+# The aws_ec2 inventory sets postgres_database_password_parameter from the
+# instance's PostgresDatabase tag. An inventory generated before this role
+# existed does not, and the role would be skipped without a word.
+- name: Refuse to skip Postgres when the inventory is out of date
+  fail:
+    msg: >-
+      This instance has the PostgresDatabase tag, but the inventory does not
+      set postgres_database_password_parameter. Regenerate the Ansible files
+      with mix ansible.build (including aws_ec2.yaml) and run setup again.
+  when: postgres_database_password_parameter is not defined and (tags | default({})).PostgresDatabase is defined
+
 - name: postgres_database
   when: postgres_database_password_parameter | default('') != ''
   become: true
@@ -59,11 +70,32 @@
         msg: >-
           /data/postgresql holds a cluster from another PostgreSQL major version
           ({{ postgres_database_other_clusters.files | map(attribute='path') | join(', ') }})
-          but none for {{ postgres_database_version }}. Upgrade it by hand
-          (pg_upgradecluster) before re-running this role.
+          but this image has PostgreSQL {{ postgres_database_version }}. This role
+          does not upgrade clusters. Boot an image with the old major version, or
+          move the data with pg_dump on the old version and a restore into a new
+          cluster; see the on-instance Postgres guide.
       when:
         - not postgres_database_existing_cluster.stat.exists
         - postgres_database_other_clusters.matched > 0
+
+    # The postgres user's UID can differ on an image built later. A cluster
+    # owned by another UID is not running (Postgres refuses to start on it).
+    - name: Check who owns the cluster on /data
+      stat:
+        path: "{{ postgres_database_data_dir }}"
+      register: postgres_database_data_dir_owner
+      when: postgres_database_existing_cluster.stat.exists
+
+    - name: Give the cluster on /data to the postgres user
+      file:
+        path: /data/postgresql
+        owner: postgres
+        group: postgres
+        recurse: true
+      when:
+        - postgres_database_existing_cluster.stat.exists
+        # pw_name is missing when the files' UID has no user on this image.
+        - (postgres_database_data_dir_owner.stat.pw_name | default('')) != 'postgres'
 
     - name: Stop PostgreSQL before moving the new cluster onto /data
       systemd:
@@ -157,6 +189,40 @@
       delay: 2
       changed_when: false
 
+    # A run interrupted after the config edits but before the restart leaves
+    # the server on Debian's default cluster in /var/lib; the next run would
+    # see no change and write the database there. Check what is running.
+    - name: Read the running data directory
+      command: runuser -u postgres -- psql -tAc "SHOW data_directory"
+      register: postgres_database_running_dir
+      changed_when: false
+
+    - name: Restart PostgreSQL on the /data cluster
+      systemd:
+        name: "postgresql@{{ postgres_database_version }}-main"
+        state: restarted
+        daemon_reload: true
+      when: postgres_database_running_dir.stdout != postgres_database_data_dir
+
+    - name: Wait for PostgreSQL after the restart
+      command: runuser -u postgres -- pg_isready
+      register: postgres_database_ready_after
+      until: postgres_database_ready_after.rc == 0
+      retries: 30
+      delay: 2
+      changed_when: false
+
+    - name: Read the running data directory again
+      command: runuser -u postgres -- psql -tAc "SHOW data_directory"
+      register: postgres_database_running_dir_after
+      changed_when: false
+
+    - name: Refuse to continue unless PostgreSQL runs from /data
+      assert:
+        that:
+          - postgres_database_running_dir_after.stdout == postgres_database_data_dir
+        fail_msg: "PostgreSQL runs from {{ postgres_database_running_dir_after.stdout }}, not {{ postgres_database_data_dir }}"
+
     - name: Read the database password from SSM
       command: >-
         aws ssm get-parameter
@@ -195,14 +261,21 @@
           SET log_min_error_statement = panic;
           SET log_statement = 'none';
           SET log_min_duration_statement = -1;
-          SET log_min_duration_sample = -1;
           SELECT format('CREATE ROLE %I LOGIN', '{{ postgres_database_user }}')
             WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{{ postgres_database_user }}')\gexec
           ALTER ROLE "{{ postgres_database_user }}" WITH LOGIN PASSWORD '{{ postgres_database_password.stdout }}';
           SELECT format('CREATE DATABASE %I OWNER %I', '{{ postgres_database_name }}', '{{ postgres_database_user }}')
             WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '{{ postgres_database_name }}')\gexec
+      register: postgres_database_sql
       changed_when: false
+      failed_when: false
       no_log: true
+
+    # no_log above hides psql's error; show it here with the password masked.
+    - name: Report why the role or database could not be created
+      fail:
+        msg: "{{ postgres_database_sql.stderr | replace(postgres_database_password.stdout, '********') }}"
+      when: postgres_database_sql.rc != 0
 
     - name: Create the app's env file directory
       file:

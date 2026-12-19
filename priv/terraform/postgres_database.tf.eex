@@ -57,7 +57,8 @@ resource "aws_ssm_parameter" "postgres_database_password" {
 resource "aws_iam_role" "postgres_database_snapshots" {
   count = length(local.postgres_database_projects) > 0 ? 1 : 0
 
-  name = "deploy-ex-pg-snapshots-${var.project_name}-${var.environment}"
+  # IAM role names are limited to 64 characters; shorten the project part.
+  name = "${substr("deploy-ex-pg-snapshots-${var.project_name}", 0, 63 - length(var.environment))}-${var.environment}"
 
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
@@ -89,7 +90,8 @@ resource "aws_iam_role_policy_attachment" "postgres_database_snapshots" {
 resource "aws_dlm_lifecycle_policy" "postgres_database_snapshots" {
   for_each = local.postgres_database_projects
 
-  description        = "Daily ${each.value.name} Postgres data volume snapshots ${var.environment}"
+  # DLM descriptions allow only letters, digits, spaces, _ and -.
+  description        = replace("${each.value.name} Postgres data volume snapshots ${var.environment}", "/[^0-9A-Za-z _-]/", "")
   execution_role_arn = aws_iam_role.postgres_database_snapshots[0].arn
   state              = "ENABLED"
 
@@ -104,11 +106,10 @@ resource "aws_dlm_lifecycle_policy" "postgres_database_snapshots" {
     # snapshot of /data restores like a server that lost power.
     parameters {
       exclude_boot_volume = true
-      no_reboot           = true
     }
 
     schedule {
-      name      = "daily"
+      name      = "postgres-data"
       copy_tags = true
 
       create_rule {
