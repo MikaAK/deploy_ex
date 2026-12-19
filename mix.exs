@@ -26,8 +26,26 @@ defmodule DeployEx.MixProject do
   # so the parsers always exist.
   defp aliases do
     [
-      "deps.compile": ["deps.compile sweet_xml", "deps.compile"]
+      "deps.compile": ["deps.compile sweet_xml", "deps.compile"],
+      "skills.build": &build_skills/1
     ]
+  end
+
+  # Copies .claude/skills (where the skills are edited) into
+  # priv/skills/references, the layout the elixir_skills package discovers in
+  # a dependency next to the priv/skills/SKILL.md router. Real files, not
+  # symlinks, so they ship in git and hex deps. Evals are left out.
+  # test/deploy_ex/skills_package_test.exs fails when the copy is stale.
+  defp build_skills(_args) do
+    references_dir = "priv/skills/references"
+    File.rm_rf!(references_dir)
+    File.mkdir_p!(references_dir)
+
+    for skill_dir <- Path.wildcard(".claude/skills/*"), File.dir?(skill_dir) do
+      target = Path.join(references_dir, Path.basename(skill_dir))
+      File.cp_r!(skill_dir, target)
+      File.rm_rf!(Path.join(target, "evals"))
+    end
   end
 
   # Run "mix help deps" to learn about dependencies.
