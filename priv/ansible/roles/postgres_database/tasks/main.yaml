@@ -229,10 +229,11 @@
         mode: "0755"
 
     # A drop-in survives deploy_node and cloud-init rewriting the main unit.
+    # The ordering keeps the app from starting before the cluster is up.
     - name: Load the database URL into the app's systemd unit
       copy:
         dest: "{{ postgres_database_app_dropin }}"
-        content: "[Service]\nEnvironmentFile={{ postgres_database_env_file }}\n"
+        content: "[Unit]\nAfter=postgresql@{{ postgres_database_version }}-main.service\nWants=postgresql@{{ postgres_database_version }}-main.service\n\n[Service]\nEnvironmentFile={{ postgres_database_env_file }}\n"
         mode: "0644"
       register: postgres_database_app_dropin_result
 

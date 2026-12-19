@@ -46,6 +46,22 @@ defmodule DeployEx.PostgresDatabaseTest do
       assert variables =~ "snapshot_retention_count must be a whole number from 1 to 1000"
     end
 
+    test "takes a snapshot interval, daily by default, limited to the hours DLM accepts",
+         %{default_dir: dir} do
+      variables = read_rendered(dir, "terraform/variables.tf")
+
+      assert variables =~ "snapshot_interval_hours  = optional(number, 24)"
+      assert variables =~ "contains([1, 2, 3, 4, 6, 8, 12, 24], try(project.postgres_database.snapshot_interval_hours, 24))"
+      assert variables =~ "snapshot_interval_hours must be one of 1, 2, 3, 4, 6, 8, 12 or 24"
+    end
+
+    test "refuses an enabled app that boots from the latest saved AMI", %{default_dir: dir} do
+      variables = read_rendered(dir, "terraform/variables.tf")
+
+      assert variables =~ "try(project.use_latest_ami, false) != true"
+      assert variables =~ "postgres_database.enabled cannot be combined with use_latest_ami"
+    end
+
     test "refuses an enabled app without a secondary EBS data volume", %{default_dir: dir} do
       variables = read_rendered(dir, "terraform/variables.tf")
 
@@ -86,6 +102,13 @@ defmodule DeployEx.PostgresDatabaseTest do
       assert resources =~ ~s(resource_types = ["INSTANCE"])
       assert resources =~ "exclude_boot_volume = true"
       assert resources =~ "count = each.value.postgres_database.snapshot_retention_count"
+    end
+
+    test "snapshots at the app's configured interval", %{default_dir: dir} do
+      resources = read_rendered(dir, "terraform/postgres_database.tf")
+
+      assert resources =~ "interval      = each.value.postgres_database.snapshot_interval_hours"
+      refute resources =~ "interval      = 24"
     end
 
     test "opens no network port for Postgres anywhere in the rendered Terraform",
@@ -266,6 +289,16 @@ defmodule DeployEx.PostgresDatabaseTest do
     end
   end
 
+  describe "save_ami role" do
+    test "never bakes an AMI of an instance that runs Postgres" do
+      [save_ami] = YamlElixir.read_from_file!(Path.join(@role_dir, "../save_ami/tasks/main.yaml"))
+
+      assert save_ami["when"] ===
+               "(save_ami_enabled | default(true)) and not (qa_node | default(false)) " <>
+                 "and (postgres_database_password_parameter | default('')) == ''"
+    end
+  end
+
   # SECTION: runtime DATABASE_URL for the app's systemd unit
 
   describe "postgres_database role — runtime DATABASE_URL" do
@@ -299,7 +332,10 @@ defmodule DeployEx.PostgresDatabaseTest do
       task = find_task!(tasks, "Load the database URL into the app's systemd unit")
 
       assert task["copy"]["dest"] === "{{ postgres_database_app_dropin }}"
-      assert task["copy"]["content"] === "[Service]\nEnvironmentFile={{ postgres_database_env_file }}\n"
+      assert task["copy"]["content"] ===
+               "[Unit]\nAfter=postgresql@{{ postgres_database_version }}-main.service\n" <>
+                 "Wants=postgresql@{{ postgres_database_version }}-main.service\n\n" <>
+                 "[Service]\nEnvironmentFile={{ postgres_database_env_file }}\n"
 
       assert defaults["postgres_database_app_dropin"] ===
                "/etc/systemd/system/{{ app_name }}.service.d/postgres-database.conf"
