@@ -288,7 +288,7 @@ postgres_database = {
 | `snapshot_interval_hours` | `24` | Hours between EBS snapshots of `/data`: 1, 2, 3, 4, 6, 8, 12 or 24 |
 | `snapshot_retention_count` | `7` | Number of snapshots to keep, 1 to 1000 (hourly for 3 days: interval `1`, count `72`) |
 
-When the field is absent or `enabled = false`, nothing is created and the plan does not change. Setup, the `DATABASE_URL`, backups and restore: [On-Instance Postgres](../how-to/on_instance_postgres.md).
+When the field is absent or `enabled = false`, no Postgres resources are created. The plan still changes once for every project: the instance role's policy gains a `Deny` on `ssm:PutParameter` for `/deploy_ex/<env>/*/postgres_password` (an in-place update), and the new `postgres_databases` output appears, empty. Setup, the `DATABASE_URL`, backups and restore: [On-Instance Postgres](../how-to/on_instance_postgres.md).
 
 ## Common Workflows
 

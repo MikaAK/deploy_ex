@@ -41,7 +41,12 @@ This fits single-node apps that do not need RDS's managed failover, point-in-tim
    mix ansible.setup --only my_app
    ```
 
-Run step 3's `ansible.setup` yourself also when you turn the option on for an instance that already exists. Terraform only adds a tag to it (the instance is not replaced), and the `setup-new-nodes` workflow skips instances already tagged `SetupComplete=true`, so nothing else installs Postgres on it.
+**Turning it on for an instance that already exists.** Terraform adds the `PostgresDatabase` tag in place; the instance is not replaced. The same apply also sets the instance's `SetupComplete` tag back to `false`, because Terraform manages that tag and the setup workflow changed it to `true` outside Terraform (this happens on every apply, not only this one). The `setup-new-nodes` workflow then runs `mix ansible.setup --only my_app` within about 15 minutes, using the `./deploys` committed in your repository, and tags the node complete again.
+
+- Commit the files `mix ansible.build` regenerated (the new role, the setup playbooks and `aws_ec2.yaml`) before or right after the apply. With the old files, the workflow's run cannot install Postgres: an old `aws_ec2.yaml` makes the role stop with "the inventory is out of date", and old setup playbooks do not include the role at all, so that run does nothing for Postgres and still marks the node complete.
+- Running step 3's `mix ansible.setup --only my_app` yourself right after the apply is the direct way, and does no harm if the workflow runs it again.
+
+**Upgrading deploy_ex in a project that already has `./deploys`.** `mix ansible.build` asks before overwriting each file it would change. Accept `aws_ec2.yaml` and the setup playbooks, or use `mix deploy_ex.upgrade_priv`; otherwise the role is not wired in.
 
 Terraform rejects `postgres_database.enabled = true` when `ebs.enable_secondary` is not `true`, when `instance_count` is more than 1, when autoscaling is on, or when `use_latest_ami` is on (see [Warnings](#warnings)).
 
@@ -104,6 +109,7 @@ Set `enabled = false` (or remove `postgres_database`) and apply. Then:
 - The app keeps the URL it started with until it restarts. Nothing restarts it.
 - The next `ansible.setup --only my_app` removes the env file and the drop-in, and reloads systemd. It does not restart the app. After the app's next restart it has no `DATABASE_URL` from the instance, so give it a URL another way first.
 - Uninstall PostgreSQL and clear `/data` by hand when you no longer need them.
+- `save_ami` stays off for this instance while `/data/postgresql` exists, even without the tag, because an AMI would copy the `/data` volume. Delete `/data/postgresql` (after moving the data elsewhere) to allow AMIs again.
 
 ## Reboots and instance replacement
 
@@ -111,7 +117,11 @@ Set `enabled = false` (or remove `postgres_database`) and apply. Then:
 - **If `/data` does not mount** (the volume is missing or slow to attach): cloud-init's `prepare-ebs-volume.sh` gives up after 120 s and still exits successfully, and the fstab entry is `nofail`, so the instance boots anyway. Postgres does not start, because it requires `/data`. The app still starts, with a URL pointing at a database that is down, and fails to connect. Check `systemctl status data.mount postgresql@*` and `/var/log/cloud-init-output.log`.
 - **Instance replacement:** the `/data` volume is a separate Terraform resource. While that resource is unchanged, it is re-attached to the new instance, and cloud-init keeps its existing filesystem. The new instance has no Postgres until `ansible.setup` runs (the `setup-new-nodes` workflow does this, or run it by hand). The role then finds the cluster on `/data` and uses it. Until then the app cannot connect.
 - **Volume replacement deletes the database.** The volume has no `prevent_destroy`. Terraform replaces it, and the old volume with the database is deleted, when any of these change: `ebs.secondary_snapshot_id`, the instance's availability zone (`instance_availability_zone`, or the subnet Terraform picked when it is unset), or `ebs.enable_secondary` (turning it off destroys the volume). Check every plan for `aws_ebs_volume` replacement and snapshot first.
-- **PostgreSQL major version change:** if a newer base image ships a different major version, the role stops with an error instead of starting an empty cluster. Upgrade the cluster by hand (`pg_upgradecluster`) first.
+- **PostgreSQL major version change:** if a replacement instance boots a newer base image with a different PostgreSQL major version, the role stops with an error instead of starting an empty cluster. The role does not upgrade clusters, and `pg_upgradecluster` cannot run on the new image (it needs the old version's binaries). Either:
+  - keep the old major version: set `instance_ami` on the app to an image that ships it, apply, and run setup; or
+  - move the data: on an instance with the old version, `pg_dump` the database to a file off the volume (for example S3). Then on the new version, move the old `/data/postgresql/<old major>` out of the way, run setup to create the new cluster, and restore the dump with `pg_restore` or `psql`.
+- **The postgres user's ID** can differ on an image built later. When the cluster on `/data` is owned by another user ID, the role gives it to the `postgres` user before starting it.
+- **An interrupted setup** can leave Debian's default cluster in `/var/lib` running. Before any SQL, the role reads the running server's `data_directory`, restarts PostgreSQL if it is not the `/data` cluster, and stops with an error if it still is not.
 
 ## Backups
 
@@ -214,6 +224,7 @@ If you need logical backups as well, run `pg_dump` on the instance (`mix deploy_
 - **No AMIs.** `save_ami` skips instances running Postgres, and Terraform rejects `use_latest_ami` together with the option. A saved AMI would include the env file with the password and a snapshot of `/data`. Instances of this app always boot from the base image and need `ansible.setup`.
 - **Terraform state holds the password.** Both `random_password` and the SSM parameter's value are stored in plain text in the Terraform state. Anyone who can read the state bucket can read the password.
 - **Encryption at rest** depends on your account's EBS default encryption setting: the data volume does not set `encrypted`. Turning it on for an existing volume means replacing it (snapshot, then restore into an encrypted volume).
+- **Instance tags are not protected.** The shared instance role has `ec2:CreateTags` on all resources (pre-existing). Any instance in the environment can change another instance's tags, including `PostgresDatabase`. The snapshot policy would then stop matching that instance, and its next `ansible.setup` would read a different SSM parameter. The next `terraform apply` puts the tag back.
 - **Reading the password is not isolated per app.** All instances in an environment share one IAM role with `ssm:GetParameter` on `/deploy_ex/<env>/*`, so any instance in the environment can read every app's Postgres password. Postgres listens on localhost only, so a read password is usable only from that app's own instance. Treat every instance in the environment as trusted with these passwords. **Overwriting it is blocked:** the role has an explicit `Deny` on `ssm:PutParameter` for `/deploy_ex/<env>/*/postgres_password`. Only Terraform, running as your own AWS identity, writes it. Other writes under `/deploy_ex/<env>/` (such as `save_ami`'s `latest_ami`) are unchanged.
 - The identity that runs `terraform.apply` needs Data Lifecycle Manager permissions (`dlm:*`) and `ssm:PutParameter`, which an RDS-only setup did not use.
 
