@@ -145,6 +145,9 @@ variable "<%= @app_name %>_project" {
       primary_size          = optional(number)
       secondary_size        = optional(number)
       secondary_snapshot_id = optional(string)
+      # Turning this on for an existing unencrypted volume REPLACES it and
+      # deletes its data. See the terraform variables reference.
+      secondary_encrypted = optional(bool)
     }))
 
     autoscaling = optional(object({

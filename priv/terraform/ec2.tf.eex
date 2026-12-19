@@ -40,6 +40,7 @@ module "ec2_instance" {
   instance_ebs_primary_size          = try(each.value.ebs.primary_size, null)
   instance_ebs_secondary_size        = try(each.value.ebs.secondary_size, null)
   instance_ebs_secondary_snapshot_id = try(each.value.ebs.secondary_snapshot_id, null)
+  instance_ebs_secondary_encrypted   = try(each.value.ebs.secondary_encrypted, null)
 
 
   enable_eip                            = try(each.value.enable_eip, null)
