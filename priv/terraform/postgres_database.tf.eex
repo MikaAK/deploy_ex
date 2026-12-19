@@ -112,7 +112,7 @@ resource "aws_dlm_lifecycle_policy" "postgres_database_snapshots" {
       copy_tags = true
 
       create_rule {
-        interval      = 24
+        interval      = each.value.postgres_database.snapshot_interval_hours
         interval_unit = "HOURS"
         times         = ["03:00"]
       }
