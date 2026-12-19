@@ -213,6 +213,15 @@ variable "deploy_ex_project" {
     error_message = "postgres_database.enabled requires a single instance: instance_count must be 1 and autoscaling must be off."
   }
 
+  validation {
+    condition = alltrue([
+      for project in values(var.deploy_ex_project) :
+      # HCL's || does not short-circuit, so read the field through try().
+      contains(range(1, 1001), try(project.postgres_database.snapshot_retention_count, 7))
+    ])
+    error_message = "postgres_database.snapshot_retention_count must be a whole number from 1 to 1000."
+  }
+
   default = {
     sentry = {
       name                       = "Sentry Monitoring"
