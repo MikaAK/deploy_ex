@@ -20,7 +20,7 @@ Renders EEx templates from `priv/terraform/` into `./deploys/terraform/`. Genera
 Cloud provider: `--provider aws|oci` (or `config :deploy_ex, cloud_provider: :oci`). Only the active provider's template set is seeded into `./deploys/terraform/` (OCI templates live in `priv/terraform/providers/oci/`); the sync runs on every build so static files stay current.
 
 Options to disable services:
-- `--no-database` — skip RDS
+- `--no-database` — skip RDS (pair with `postgres_database` below to run Postgres on the app instance)
 - `--no-redis` — skip Redis
 - `--no-grafana` — skip Grafana UI
 - `--no-loki` — skip Grafana Loki logging
@@ -100,6 +100,12 @@ mix terraform.show_password
 
 Auto-detects format: `.pgdump` → `pg_restore`, `.sql` → `psql`.
 
+These tasks work with RDS only.
+
+### Postgres on the app instance (no RDS)
+
+Per app in `variables.tf`: `postgres_database = { enabled = true }` plus `ebs = { enable_secondary = true }`, single instance, no autoscaling, no `use_latest_ami` (Terraform validation enforces all four). Terraform creates a random password in SSM at `/deploy_ex/<env>/<project>/<app>/postgres_password`, tags the instance `PostgresDatabase=<that path>`, and adds a DLM snapshot policy for `/data` (`snapshot_interval_hours`, default 24; `snapshot_retention_count`, default 7). `save_ami` skips tagged instances. For an existing instance, the apply resets `SetupComplete` to `false` (Terraform manages that tag), so `setup-new-nodes` re-runs setup from the committed `./deploys`. Commit the regenerated Ansible files first, or run `mix ansible.setup --only <app>` yourself. `save_ami` also skips any instance with `/data/postgresql`. The `postgres_database` Ansible role (in every setup playbook, skipped without the tag) installs Debian's `postgresql`, puts the cluster on `/data/postgresql/<major>/main`, listens on localhost only, and creates the app role and database. The role also writes `DATABASE_URL` (name overridable through `postgres_database_env_var`) to the root-only `/etc/deploy_ex/<app>/postgres_database.env`, loaded through the drop-in `<app>.service.d/postgres-database.conf`, so a `runtime.exs` app gets it after `ansible.setup`; deploys don't touch the drop-in. Full guide: `guides/how-to/on_instance_postgres.md`.
+
 ## Ansible Operations
 
 ### Generate Configuration
@@ -141,6 +147,7 @@ Deploy pulls release from S3 and restarts the systemd service.
 | `grafana_loki` / `grafana_alloy` | Log aggregation (Alloy ships logs to Loki) |
 | `prometheus_db` / `prometheus_exporter` | Metrics collection |
 | `redis_server` | Redis node |
+| `postgres_database` | Postgres on the app instance (runs only on instances tagged `PostgresDatabase`) |
 | `rabbitmq_server` | RabbitMQ node (opt-in via `terraform.build --rabbitmq`) |
 | `clickhouse` | ClickHouse node (opt-in via `terraform.build --clickhouse`) |
 | `letsencrypt` | SSL certificates |
