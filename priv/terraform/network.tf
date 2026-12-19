@@ -37,9 +37,13 @@ module "vpc" {
   public_subnet_ipv6_prefixes   = var.disable_ipv6 ? [] : [3, 4, 5]
   database_subnet_ipv6_prefixes = var.disable_ipv6 ? [] : [6, 7, 8]
 
-  # Allow IPv6 DNS resolution for IPv4 addresses
-  private_subnet_enable_dns64 = !var.disable_ipv6
-  public_subnet_enable_dns64  = !var.disable_ipv6
+  # DNS64 synthesizes 64:ff9b::/96 addresses for IPv4-only hosts, which only
+  # work through a NAT gateway (NAT64). There is no NAT gateway here, and the
+  # module routes 64:ff9b::/96 only for private subnets with
+  # enable_nat_gateway on. Turn private_subnet_enable_dns64 on together
+  # with a NAT gateway; leave public subnets off.
+  private_subnet_enable_dns64 = false
+  public_subnet_enable_dns64  = false
 
   # This makes the database publicly accessible (Not Recommended)
   create_database_internet_gateway_route = false

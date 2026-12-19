@@ -218,7 +218,7 @@ resource "aws_instance" "ec2_instance" {
     # error naming neither cause. Fail at plan time instead, legibly.
     precondition {
       condition = var.instance_availability_zone == null ? true : length(data.aws_subnets.az_specific[0].ids) > 0
-      error_message = "instance_availability_zone is pinned to ${var.instance_availability_zone} but none of the subnets in var.subnet_ids (${join(", ", var.subnet_ids)}) are in that AZ; pin a different AZ or add a subnet there."
+      error_message = "instance_availability_zone is pinned to ${var.instance_availability_zone == null ? "" : var.instance_availability_zone} but none of the subnets in var.subnet_ids (${join(", ", var.subnet_ids)}) are in that AZ; pin a different AZ or add a subnet there."
     }
   }
 }

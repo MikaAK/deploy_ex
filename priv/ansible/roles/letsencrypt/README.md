@@ -147,11 +147,9 @@ Optional environment variables can override certificate paths:
 - Check certbot logs: `journalctl -u certbot`
 
 ### Service Issues
-- Restart services after certificate changes:
+- Restart the app after certificate changes (the units in `letsencrypt_restart_units`, default the app's own unit):
   ```bash
-  systemctl restart cfx-web
-  systemctl restart cfx-cms
-  systemctl restart cfx-hooks
+  systemctl restart <app_name>
   ```
 
 ## Security Notes
