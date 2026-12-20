@@ -16,8 +16,12 @@ defmodule Mix.Tasks.DeployEx.Certificates.Rollback do
   mix deploy_ex.certificates.rollback --host app.example.com
   ```
 
+  Run twice, the second rollback would undo the first, so it refuses when
+  `current` already says `rollback: true`.
+
   ## Options
   - `--host` - the certificate's host name (required)
+  - `--force` - roll back even though `current` already is a rollback
   """
 
   def run(args) do
@@ -25,9 +29,9 @@ defmodule Mix.Tasks.DeployEx.Certificates.Rollback do
     Application.ensure_all_started(:ex_aws)
 
     with :ok <- DeployExHelpers.check_valid_project() do
-      host = parse_args!(args)
+      {host, force?} = parse_args!(args)
 
-      case DeployEx.SharedCertificate.rollback(host) do
+      case DeployEx.SharedCertificate.rollback(host, force: force?) do
         {:ok, result} ->
           Mix.shell().info("#{host}: current moved from #{result.previous_set_id} back to #{result.set_id} (rollback)")
 
@@ -39,8 +43,8 @@ defmodule Mix.Tasks.DeployEx.Certificates.Rollback do
 
   @doc false
   def parse_args!(args) do
-    {opts, _rest} = OptionParser.parse!(args, strict: [host: :string])
+    {opts, _rest} = OptionParser.parse!(args, strict: [host: :string, force: :boolean])
 
-    opts[:host] || Mix.raise("--host is required")
+    {opts[:host] || Mix.raise("--host is required"), opts[:force] === true}
   end
 end

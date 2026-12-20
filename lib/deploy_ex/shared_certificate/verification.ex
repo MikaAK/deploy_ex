@@ -4,6 +4,8 @@ defmodule DeployEx.SharedCertificate.Verification do
   run in this order and the first failure is returned, naming the check in
   `details.check`:
 
+    0. `:pem_format` - `cert` is exactly one certificate block and `chain` one or
+       more, with nothing else in either part (never a key)
     1. `:serial` - the certificate's serial equals the pointer's `set_id`
     2. `:key_mismatch` - the private key belongs to the certificate
     3. `:expired` - notAfter is in the future
@@ -29,12 +31,16 @@ defmodule DeployEx.SharedCertificate.Verification do
     Record.extract(:OTPSubjectPublicKeyInfo, from_lib: "public_key/include/public_key.hrl")
   )
 
+  @certificate_block ~r/-----BEGIN CERTIFICATE-----[A-Za-z0-9+\/=\s]*?-----END CERTIFICATE-----/
+
   @type set :: %{cert: String.t(), chain: String.t(), privkey: String.t()}
 
   @spec verify(set(), DeployEx.SharedCertificate.Pointer.t(), DateTime.t() | nil, keyword()) ::
           :ok | {:error, ErrorMessage.t()}
   def verify(set, pointer, installed_not_after, opts) do
-    with {:ok, leaf_der} <- decode_single_certificate(set.cert),
+    with :ok <- check_certificate_blocks_only(set.cert, "cert", 1, 1),
+         :ok <- check_certificate_blocks_only(set.chain, "chain", 1, :infinity),
+         {:ok, leaf_der} <- decode_single_certificate(set.cert),
          :ok <- check_serial(leaf_der, pointer.set_id),
          :ok <- check_key(leaf_der, set.privkey),
          :ok <- check_expiry(leaf_der, opts),
@@ -60,6 +66,19 @@ defmodule DeployEx.SharedCertificate.Verification do
   end
 
   # CHECKS
+
+  # Nothing but certificate blocks and whitespace: a private key or any other
+  # block in a part that is written 0644 must never get as far as a file.
+  defp check_certificate_blocks_only(pem, part, min, max) do
+    count = @certificate_block |> Regex.scan(pem) |> length()
+    leftovers = Regex.split(@certificate_block, pem)
+
+    if Enum.all?(leftovers, &(String.trim(&1) === "")) and count >= min and count <= max do
+      :ok
+    else
+      failure(:pem_format, "#{part} is not made of certificate blocks only", %{part: part})
+    end
+  end
 
   defp check_serial(leaf_der, set_id) do
     serial = leaf_der |> decode_tbs() |> tbs_certificate(:serialNumber)
@@ -208,10 +227,11 @@ defmodule DeployEx.SharedCertificate.Verification do
     date_time
   end
 
-  defp failure(check, reason) do
+  defp failure(check, reason, extra_details \\ %{}) do
     {:error,
-     ErrorMessage.unprocessable_entity("shared certificate not fetched: #{reason}", %{
-       check: check
-     })}
+     ErrorMessage.unprocessable_entity(
+       "shared certificate not fetched: #{reason}",
+       Map.put(extra_details, :check, check)
+     )}
   end
 end

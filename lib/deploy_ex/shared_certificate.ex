@@ -15,7 +15,8 @@ defmodule DeployEx.SharedCertificate do
 
   Options for every function: `:client` (a `DeployEx.SharedCertificate.Ssm`
   module), `:client_opts` (passed to it, with `:region`), `:prefix`, `:now`
-  and for `fetch/3` `:trusted_cacerts`. All default from `DeployEx.Config`.
+  for `fetch/3` `:trusted_cacerts` and `:rename_fn` (a test seam over `File.rename/2`),
+  and for `rollback/2` `force: true`, which allows a rollback when `current` is already one. All default from `DeployEx.Config`.
   """
 
   alias DeployEx.SharedCertificate.{Installation, Pointer, Verification}
@@ -45,7 +46,7 @@ defmodule DeployEx.SharedCertificate do
     with {:ok, pointer} <- read_pointer(host, opts),
          {:ok, set} <- read_set(host, pointer.set_id, opts),
          :ok <- Verification.verify(set, pointer, installed_not_after(dir), opts),
-         :ok <- Installation.install(dir, set) do
+         :ok <- Installation.install(dir, set, rename_fn: opts[:rename_fn]) do
       {:ok, %{host: host, set_id: pointer.set_id, rollback: pointer.rollback}}
     end
   end
@@ -55,6 +56,7 @@ defmodule DeployEx.SharedCertificate do
     opts = with_defaults(opts)
 
     with {:ok, current} <- read_pointer(host, opts),
+         :ok <- check_not_already_rolled_back(current, opts),
          {:ok, previous_set_id} <- find_previous_set_id(host, current.set_id, opts),
          :ok <- check_previous_set_usable(host, previous_set_id, opts),
          :ok <- write_rollback_pointer(host, previous_set_id, opts) do
@@ -65,8 +67,10 @@ defmodule DeployEx.SharedCertificate do
   # POINTER AND SET
 
   defp read_pointer(host, opts) do
-    with {:ok, %{value: value}} <- get_parameter(pointer_name(host, opts), opts) do
-      Pointer.decode(value)
+    name = pointer_name(host, opts)
+
+    with {:ok, %{value: value}} <- get_parameter(name, opts) do
+      Pointer.decode(value, name)
     end
   end
 
@@ -79,15 +83,17 @@ defmodule DeployEx.SharedCertificate do
   end
 
   defp read_not_after(host, set_id, opts) do
-    with {:ok, %{value: value}} <- get_parameter("#{set_path(host, set_id, opts)}/not_after", opts) do
-      parse_not_after(value)
+    name = "#{set_path(host, set_id, opts)}/not_after"
+
+    with {:ok, %{value: value}} <- get_parameter(name, opts) do
+      parse_not_after(value, name)
     end
   end
 
-  defp parse_not_after(value) do
+  defp parse_not_after(value, name) do
     case DateTime.from_iso8601(value) do
       {:ok, date_time, _offset} -> {:ok, date_time}
-      {:error, _reason} -> {:error, ErrorMessage.unprocessable_entity("invalid not_after", %{value: value})}
+      {:error, _reason} -> {:error, ErrorMessage.unprocessable_entity("invalid not_after", %{name: name})}
     end
   end
 
@@ -116,6 +122,20 @@ defmodule DeployEx.SharedCertificate do
 
   # ROLLBACK
 
+  defp check_not_already_rolled_back(%{rollback: true}, opts) do
+    if opts[:force] === true do
+      :ok
+    else
+      {:error,
+       ErrorMessage.unprocessable_entity(
+         "current already says rollback, a second rollback would undo the first (pass force to do it anyway)",
+         %{check: :already_rolled_back}
+       )}
+    end
+  end
+
+  defp check_not_already_rolled_back(%{rollback: false}, _opts), do: :ok
+
   defp find_previous_set_id(host, current_set_id, opts) do
     with {:ok, parameters} <- list_parameters("#{host_path(host, opts)}/sets", opts, recursive: true) do
       parameters
@@ -139,7 +159,7 @@ defmodule DeployEx.SharedCertificate do
 
   defp latest_not_after(parameters) do
     with %{value: value} <- Enum.find(parameters, &(Path.basename(&1.name) === "not_after")),
-         {:ok, not_after} <- parse_not_after(value) do
+         {:ok, not_after} <- parse_not_after(value, "not_after") do
       DateTime.to_unix(not_after)
     else
       _ -> 0

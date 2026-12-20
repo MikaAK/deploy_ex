@@ -2,22 +2,34 @@ defmodule DeployEx.SharedCertificate.Installation do
   @moduledoc """
   Writes a verified set into a directory, atomically per file.
 
-  Every file is first written beside its target under a temporary name (the
-  private key is created with mode 0600 before any byte is written), and only
-  when all four are on disk are they moved into place with `File.rename/2`:
-  `cert.pem` and `chain.pem` first, then `fullchain.pem`, then `privkey.pem`.
-  When anything fails before the renames, the directory is untouched and the
-  temporary files are removed.
+  Every file is first written under a temporary name inside a private (0700)
+  staging directory beside the target, so nothing is readable by others whatever
+  the default file mode is; the private key is created exclusively and chmod-ed
+  to 0600 before any byte is written. Only when all four are on disk are they
+  moved into place with `File.rename/2`: `cert.pem` and `chain.pem` first, then
+  `fullchain.pem`, then `privkey.pem` last. When anything fails before the
+  renames, the target directory is untouched and the staging directory is
+  removed.
+
+  `rename_fn` (default `&File.rename/2`) is a seam for tests that record the
+  order and the staging state.
   """
 
   @type set :: %{cert: String.t(), chain: String.t(), privkey: String.t()}
 
-  @spec install(Path.t(), set()) :: :ok | {:error, ErrorMessage.t()}
-  def install(dir, set) do
+  @spec install(Path.t(), set(), keyword()) :: :ok | {:error, ErrorMessage.t()}
+  def install(dir, set, opts \\ []) do
+    rename_fn = opts[:rename_fn] || (&File.rename/2)
+
     with :ok <- make_directory(dir),
-         {:ok, staged} <- stage_files(dir, build_files(set)),
-         :ok <- move_into_place(staged) do
-      :ok
+         {:ok, stage_dir} <- make_staging_directory(dir) do
+      try do
+        with {:ok, staged} <- stage_files(stage_dir, dir, build_files(set)) do
+          move_into_place(staged, rename_fn)
+        end
+      after
+        File.rm_rf(stage_dir)
+      end
     end
   end
 
@@ -36,13 +48,25 @@ defmodule DeployEx.SharedCertificate.Installation do
     end
   end
 
-  defp stage_files(dir, files) do
+  defp make_staging_directory(dir) do
+    stage_dir = Path.join(dir, ".stage-#{random_suffix()}")
+
+    with :ok <- File.mkdir(stage_dir),
+         :ok <- File.chmod(stage_dir, 0o700) do
+      {:ok, stage_dir}
+    else
+      {:error, reason} ->
+        {:error, ErrorMessage.internal_server_error("could not create #{stage_dir}", %{reason: reason})}
+    end
+  end
+
+  defp stage_files(stage_dir, target_dir, files) do
     Enum.reduce_while(files, {:ok, []}, fn {name, content, mode}, {:ok, staged} ->
-      temp_path = Path.join(dir, ".#{name}.tmp-#{random_suffix()}")
+      temp_path = Path.join(stage_dir, name)
 
       case write_with_mode(temp_path, content, mode) do
-        :ok -> {:cont, {:ok, staged ++ [{temp_path, Path.join(dir, name)}]}}
-        {:error, error} -> {:halt, {:error, discard_temp_files([{temp_path, nil} | staged], error)}}
+        :ok -> {:cont, {:ok, staged ++ [{temp_path, Path.join(target_dir, name)}]}}
+        {:error, error} -> {:halt, {:error, error}}
       end
     end)
   end
@@ -59,24 +83,18 @@ defmodule DeployEx.SharedCertificate.Installation do
     end
   end
 
-  defp move_into_place(staged) do
+  defp move_into_place(staged, rename_fn) do
     Enum.reduce_while(staged, :ok, fn {temp_path, target_path}, :ok ->
-      case File.rename(temp_path, target_path) do
+      case rename_fn.(temp_path, target_path) do
         :ok ->
           {:cont, :ok}
 
         {:error, reason} ->
-          error = ErrorMessage.internal_server_error("could not replace #{target_path}", %{reason: reason})
-
-          {:halt, {:error, discard_temp_files(staged, error)}}
+          {:halt,
+           {:error,
+            ErrorMessage.internal_server_error("could not replace #{target_path}", %{reason: reason})}}
       end
     end)
-  end
-
-  defp discard_temp_files(staged, error) do
-    Enum.each(staged, fn {temp_path, _target_path} -> File.rm(temp_path) end)
-
-    error
   end
 
   defp random_suffix, do: 6 |> :crypto.strong_rand_bytes() |> Base.encode16(case: :lower)

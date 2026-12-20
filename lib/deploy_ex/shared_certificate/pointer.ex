@@ -13,13 +13,13 @@ defmodule DeployEx.SharedCertificate.Pointer do
   @spec encode(String.t(), boolean()) :: String.t()
   def encode(set_id, rollback), do: Jason.encode!(%{"set_id" => set_id, "rollback" => rollback})
 
-  @spec decode(String.t()) :: {:ok, t()} | {:error, ErrorMessage.t()}
-  def decode(value) do
+  @spec decode(String.t(), String.t()) :: {:ok, t()} | {:error, ErrorMessage.t()}
+  def decode(value, name) do
     with {:ok, %{"set_id" => set_id, "rollback" => rollback}} <- Jason.decode(value),
          true <- set_id?(set_id) and is_boolean(rollback) do
       {:ok, %{set_id: set_id, rollback: rollback}}
     else
-      _ -> {:error, ErrorMessage.unprocessable_entity("invalid certificate pointer", %{value: value})}
+      _ -> {:error, ErrorMessage.unprocessable_entity("invalid certificate pointer", %{name: name})}
     end
   end
 

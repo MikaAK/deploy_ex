@@ -102,6 +102,25 @@ defmodule DeployEx.SharedCertificateTest do
     end
   end
 
+  describe "errors never carry a parameter value" do
+    test "a pointer that is not the expected JSON", %{store: store, opts: opts, dir: dir} do
+      FakeSsm.put(store, pointer_path(), "SECRETMARKER9f3a")
+
+      assert {:error, error} = SharedCertificate.fetch(@host, dir, opts)
+      refute inspect(error) =~ "SECRETMARKER9f3a"
+      assert error.details.name === pointer_path()
+    end
+
+    test "a not_after that is not a date", %{store: store, opts: opts, base: base} do
+      put_set(store, base, %{"not_after" => "SECRETMARKER9f3a"})
+      put_pointer(store, base.set_id)
+
+      assert {:error, error} = SharedCertificate.status(@host, opts)
+      refute inspect(error) =~ "SECRETMARKER9f3a"
+      assert error.details.name === set_path(base.set_id, "not_after")
+    end
+  end
+
   describe "fetch/3 installs a verified set" do
     test "writes the four files with their modes, fullchain = cert + chain", %{store: store, opts: opts, dir: dir, base: base} do
       publish(store, base)
@@ -137,6 +156,31 @@ defmodule DeployEx.SharedCertificateTest do
       for {file, inode} <- inodes do
         refute File.stat!(Path.join(dir, file)).inode === inode
       end
+    end
+
+    test "renames the certificate files first and privkey.pem last, from a private staging directory", %{store: store, opts: opts, dir: dir, base: base} do
+      publish(store, base)
+      test_pid = self()
+
+      rename_fn = fn from, to ->
+        send(test_pid, {:rename, from, to, mode(Path.dirname(from)), mode(from)})
+        File.rename(from, to)
+      end
+
+      assert {:ok, _} = SharedCertificate.fetch(@host, dir, [rename_fn: rename_fn] ++ opts)
+
+      renames = for _ <- 1..4, do: (receive do {:rename, from, to, dir_mode, file_mode} -> {from, to, dir_mode, file_mode} end)
+
+      assert Enum.map(renames, fn {_from, to, _, _} -> Path.basename(to) end) ===
+               ~w(cert.pem chain.pem fullchain.pem privkey.pem)
+
+      for {from, to, dir_mode, _file_mode} <- renames do
+        assert dir_mode === 0o700
+        refute Path.dirname(from) === dir
+        assert Path.dirname(to) === dir
+      end
+
+      assert {_from, _to, _dir_mode, 0o600} = List.last(renames)
     end
 
     test "reads the pointer before any part, and only that set's parts", %{store: store, opts: opts, dir: dir, base: base} do
@@ -266,6 +310,31 @@ defmodule DeployEx.SharedCertificateTest do
       assert installed_snapshot(dir) === snapshot
     end
 
+    for {label, part, kind} <- [
+          {"a private key inside chain", "chain", :chain_with_key},
+          {"a private key inside cert", "cert", :cert_with_key},
+          {"text outside the blocks", "chain", :chain_with_text},
+          {"another block type", "chain", :chain_with_crl},
+          {"an empty chain", "chain", :empty_chain},
+          {"two certificates in cert", "cert", :two_certs}
+        ] do
+      test "#{label} rejects the whole set before any file is written", ctx do
+        %{store: store, opts: opts, dir: dir, snapshot: snapshot} = ctx
+        new = CertFactory.build(validity_days: {-1, 60})
+        put_set(store, new, %{unquote(part) => bad_part(unquote(kind), new)})
+        put_pointer(store, new.set_id)
+        opts = Keyword.update!(opts, :trusted_cacerts, &[new.root_der | &1])
+
+        assert {:error, %ErrorMessage{details: %{check: :pem_format, part: unquote(part)}} = error} =
+                 SharedCertificate.fetch(@host, dir, opts)
+
+        refute inspect(error) =~ "PRIVATE KEY"
+        refute inspect(error) =~ String.slice(new.privkey_pem, 40, 30)
+        assert installed_snapshot(dir) === snapshot
+        assert dir |> File.ls!() |> Enum.sort() === ~w(cert.pem chain.pem fullchain.pem privkey.pem)
+      end
+    end
+
     test "the same older set is installed when the pointer carries the rollback marker", ctx do
       %{store: store, opts: opts, dir: dir} = ctx
       older = CertFactory.build(validity_days: {-1, 10})
@@ -277,6 +346,13 @@ defmodule DeployEx.SharedCertificateTest do
       assert File.read!(Path.join(dir, "cert.pem")) === older.cert_pem
     end
   end
+
+  defp bad_part(:chain_with_key, set), do: set.chain_pem <> set.privkey_pem
+  defp bad_part(:cert_with_key, set), do: set.cert_pem <> set.privkey_pem
+  defp bad_part(:chain_with_text, set), do: set.chain_pem <> "stray text\n"
+  defp bad_part(:chain_with_crl, set), do: set.chain_pem <> "-----BEGIN X509 CRL-----\nQUJD\n-----END X509 CRL-----\n"
+  defp bad_part(:empty_chain, _set), do: ""
+  defp bad_part(:two_certs, set), do: set.cert_pem <> set.cert_pem
 
   describe "rollback/2" do
     setup %{store: store, base: base} do
@@ -316,6 +392,25 @@ defmodule DeployEx.SharedCertificateTest do
 
       assert {:error, %ErrorMessage{details: %{check: :expired}}} = SharedCertificate.rollback(@host, opts)
       refute {:put_parameter, pointer_path()} in FakeSsm.calls(store)
+    end
+
+    test "a second rollback refuses, because current already says rollback", %{store: store, opts: opts} do
+      assert {:ok, _} = SharedCertificate.rollback(@host, opts)
+      puts_before = Enum.count(FakeSsm.calls(store), &match?({:put_parameter, _}, &1))
+
+      assert {:error, %ErrorMessage{details: %{check: :already_rolled_back}}} =
+               SharedCertificate.rollback(@host, opts)
+
+      assert Enum.count(FakeSsm.calls(store), &match?({:put_parameter, _}, &1)) === puts_before
+    end
+
+    test "force: true allows a second rollback", %{store: store, opts: opts, newer: newer} do
+      assert {:ok, _} = SharedCertificate.rollback(@host, opts)
+
+      assert {:ok, %{set_id: set_id}} = SharedCertificate.rollback(@host, [force: true] ++ opts)
+      assert set_id === newer.set_id
+      assert {:ok, %{value: value}} = FakeSsm.get_parameter(pointer_path(), store: store)
+      assert Jason.decode!(value)["rollback"] === true
     end
   end
 end

@@ -62,7 +62,8 @@ defmodule Mix.Tasks.DeployEx.CertificatesTest do
     end
 
     test "rollback needs --host" do
-      assert "a.example.test" === Rollback.parse_args!(["--host", "a.example.test"])
+      assert {"a.example.test", false} === Rollback.parse_args!(["--host", "a.example.test"])
+      assert {"a.example.test", true} === Rollback.parse_args!(["--host", "a.example.test", "--force"])
       assert_raise Mix.Error, ~r/--host/, fn -> Rollback.parse_args!([]) end
     end
   end
