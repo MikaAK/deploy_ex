@@ -48,6 +48,18 @@ if [ -e /tmp/flags/aws_hang_ignore_term ]; then
   trap '' TERM
   sleep 1000
 fi
+if [ "$1 $2" = "ec2 create-image" ]; then
+  {
+    echo "create-image sees:"
+    find /etc/letsencrypt /var/lib/deploy_ex -type f 2> /dev/null | sort
+    ls -d /run/save-ami-certificate-stash 2>&1
+    echo "end"
+  } >> /tmp/create-image.log
+  if [ -e /tmp/create_image_fails ]; then echo "create-image failed" >&2; exit 1; fi
+  echo '{"ImageId": "ami-test0001"}'
+  exit 0
+fi
+case "$1 $2" in "ssm put-parameter" | "ec2 wait" | "ec2 describe-images") exit 0 ;; esac
 [ "$1 $2" = "ssm get-parameter" ] || [ "$1 $2" = "ssm get-parameters-by-path" ] || { echo "unsupported: $*" >&2; exit 2; }
 sub=$2
 shift 2
@@ -88,9 +100,30 @@ WRAPPER
   cat > /usr/local/bin/mv <<'MV'
 #!/usr/bin/env bash
 echo "$@" >> /tmp/mv.log
+if [ -e /tmp/flags/kill_before_cert_rename ] && [[ "${*: -1}" == */cert.pem ]]; then
+  kill -9 "$PPID"
+  exit 137
+fi
 exec /bin/mv "$@"
 MV
   chmod 0755 /usr/local/bin/mv
+
+  cat > /usr/local/bin/shred <<'SHRED'
+#!/usr/bin/env bash
+echo "$@" >> /tmp/shred.log
+exec /usr/bin/shred "$@"
+SHRED
+  chmod 0755 /usr/local/bin/shred
+
+  cat > /usr/local/bin/systemctl <<'SYSTEMCTL'
+#!/usr/bin/env bash
+if [ "$1" = try-restart ]; then
+  live=/etc/letsencrypt/live/app.example.test
+  echo "try-restart $2 key=$(sha256sum < $live/privkey.pem) fullchain=$(sha256sum < $live/fullchain.pem) cert=$(sha256sum < $live/cert.pem)" >> /tmp/systemctl.log
+fi
+exec /usr/bin/systemctl "$@"
+SYSTEMCTL
+  chmod 0755 /usr/local/bin/systemctl
 
   new_ca ca1
   new_ca ca2
@@ -567,15 +600,19 @@ case_t_aws_that_ignores_term_is_killed() {
   expect_refused "could not read" "aws hangs and ignores TERM"
 }
 
-case_u_stale_work_directory_is_removed() {
+case_u_stale_work_directory_is_shredded_and_removed() {
   reset
   issue ca1 int1 a 0abc1 "-1 day" "+60 days"
   mkdir -p "$LIVE/.fetch.stale"
   echo "left by a killed fetch" > "$LIVE/.fetch.stale/privkey.pem"
   publish a
+  : > /tmp/shred.log
   run_fetch
   assert_eq "$RC" 0 "installed"
   assert_eq "$(ls -A "$LIVE" | grep -c '^\.fetch\.')" 0 "the stale work directory is gone"
+  assert_contains "$(cat /tmp/shred.log)" "$LIVE/.fetch.stale/privkey.pem" "its key file was shredded before the directory was removed"
+  assert_not_contains "$OUT" "find:" "nothing is printed about the cleanup"
+  assert_not_contains "$OUT" "missing argument" "no find error"
 }
 
 case_v_up_to_date_verifies_the_installed_pair() {
@@ -593,6 +630,102 @@ case_v_up_to_date_verifies_the_installed_pair() {
   run_fetch
   assert_contains "$OUT" "does not verify" "a damaged fullchain.pem is not 'up to date'"
   assert_eq "$(cat "$LIVE/cert.pem" "$LIVE/chain.pem" | sha256sum)" "$(sha256sum < "$LIVE/fullchain.pem")" "fullchain.pem is rebuilt"
+}
+
+
+# A block labelled CERTIFICATE whose body is a private key's base64 (three shapes).
+mislabelled_key_body() { sed '/^-----/d' "$W/b/privkey.pem"; }
+
+reject_mislabelled() { # <description> <file content in the store's chain part, built by the caller>
+  assert_not_contains "$OUT" "$(mislabelled_key_body | head -1 | cut -c1-20)" "$1: the key text is not printed"
+}
+
+case_q5_key_labelled_certificate_appended() {
+  reset
+  issue ca1 int1 a 0abc1 "-1 day" "+60 days"
+  issue ca1 int1 b beef2 "-1 day" "+90 days"
+  install_old a
+  publish b
+  { printf -- '-----BEGIN CERTIFICATE-----\n'; mislabelled_key_body; printf -- '-----END CERTIFICATE-----\n'; } >> "$SET_BASE/sets/beef2/chain"
+  run_fetch
+  expect_refused "chain is not made of certificate blocks only" "key body labelled CERTIFICATE, appended to the chain"
+  reject_mislabelled "appended"
+}
+
+case_q6_key_labelled_certificate_first() {
+  reset
+  issue ca1 int1 a 0abc1 "-1 day" "+60 days"
+  issue ca1 int1 b beef2 "-1 day" "+90 days"
+  install_old a
+  publish b
+  { printf -- '-----BEGIN CERTIFICATE-----\n'; mislabelled_key_body; printf -- '-----END CERTIFICATE-----\n'; cat "$W/b/chain.pem"; } > "$SET_BASE/sets/beef2/chain"
+  run_fetch
+  expect_refused "chain is not made of certificate blocks only" "key body labelled CERTIFICATE, first in the chain"
+  reject_mislabelled "first"
+}
+
+case_q7_key_labelled_certificate_on_one_line() {
+  reset
+  issue ca1 int1 a 0abc1 "-1 day" "+60 days"
+  issue ca1 int1 b beef2 "-1 day" "+90 days"
+  install_old a
+  publish b
+  { cat "$W/b/chain.pem"; printf -- '-----BEGIN CERTIFICATE-----%s-----END CERTIFICATE-----\n' "$(mislabelled_key_body | tr -d '\n')"; } > "$SET_BASE/sets/beef2/chain"
+  run_fetch
+  expect_refused "chain is not made of certificate blocks only" "key body labelled CERTIFICATE, on the BEGIN line"
+  reject_mislabelled "one line"
+}
+
+case_w_marker_is_on_disk_before_any_key_file() {
+  reset
+  issue ca1 int1 a 0abc1 "-1 day" "+60 days"
+  issue ca1 int1 b beef2 "-1 day" "+90 days"
+  for name in a b; do
+    : > /tmp/mv.log
+    publish $name
+    run_fetch
+    assert_eq "$RC" 0 "set $name installed"
+    assert_eq "$(awk '{print $NF}' /tmp/mv.log | grep "^$LIVE/" | xargs -n1 basename | head -2 | tr '\n' ' ')" \
+      ".deploy_ex_shared_certificate cert.pem " "set $name: the marker is renamed into place before the first key file"
+    assert_eq "$(awk '{print $NF}' /tmp/mv.log | grep "^$LIVE/" | xargs -n1 basename | grep -n -x -e .deploy_ex_shared_certificate -e privkey.pem | head -1 | cut -d: -f2)" \
+      .deploy_ex_shared_certificate "set $name: the marker comes before privkey.pem"
+  done
+}
+
+case_x_a_fetch_killed_before_the_renames_leaves_the_old_key_and_a_marker() {
+  reset
+  issue ca1 int1 a 0abc1 "-1 day" "+60 days"
+  issue ca1 int1 b beef2 "-1 day" "+90 days"
+  install_old a
+  rm -f "$LIVE/.deploy_ex_shared_certificate"
+  publish b
+  touch $FLAGS/kill_before_cert_rename
+  run_fetch
+  rm -f $FLAGS/kill_before_cert_rename
+  assert_ne "$RC" 0 "the fetch was killed"
+  assert_eq "$(snapshot)" "$BEFORE" "the old key files are intact"
+  assert_eq "$(test -e "$LIVE/.deploy_ex_shared_certificate" && echo present)" present "the marker is already there"
+  assert_eq "$(ls -A "$LIVE" | grep -c '^\.fetch\.')" 1 "the killed fetch left its work directory"
+  run_fetch
+  assert_eq "$RC" 0 "the next fetch installs"
+  assert_eq "$(installed_serial)" beef2 "the new set is in place"
+  assert_eq "$(ls -A "$LIVE" | grep -c '^\.fetch\.')" 0 "and the stale work directory is gone"
+}
+
+case_y_restart_happens_after_all_four_renames() {
+  reset
+  issue ca1 int1 a 0abc1 "-1 day" "+60 days"
+  issue ca1 int1 b beef2 "-1 day" "+90 days"
+  start_app
+  publish a
+  run_fetch
+  publish b
+  : > /tmp/systemctl.log
+  run_fetch
+  assert_eq "$RC" 0 "new set installed"
+  assert_eq "$(cat /tmp/systemctl.log)" \
+    "try-restart app key=$(sha256sum < "$W/b/privkey.pem") fullchain=$(cat "$W/b/cert.pem" "$W/b/chain.pem" | sha256sum) cert=$(sha256sum < "$W/b/cert.pem")" \
+    "at the moment of the restart all of the new key, certificate and fullchain are in place"
 }
 
 case_f_units() {

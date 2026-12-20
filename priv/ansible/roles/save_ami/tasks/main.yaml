@@ -33,9 +33,8 @@
       changed_when: false
       failed_when: false
 
-    - name: Move the shared certificate files out of the image
+    - name: Look for shared certificate files and move them out of the image
       include_tasks: strip_certificates.yaml
-      when: shared_certificate_enabled | default(false) | bool
 
     # The image must start nothing: the first-boot script enables and starts the
     # pinned release on a fresh node. `disable` does not stop the running
@@ -67,7 +66,6 @@
 
     - name: Move the certificate files back right after the image id is returned
       include_tasks: restore_certificates.yaml
-      when: shared_certificate_enabled | default(false) | bool
 
     - name: Enable the service again right after the image id is returned, {{ app_name }}
       systemd:
@@ -126,7 +124,6 @@
   always:
     - name: Move the certificate files back on this node
       include_tasks: restore_certificates.yaml
-      when: shared_certificate_enabled | default(false) | bool
 
     - name: Enable the service again on this node, {{ app_name }}
       systemd:

@@ -52,7 +52,6 @@ defmodule DeployEx.SaveAmiCertificatesTest do
     vars:
       app_name: my_app
       env: test
-      shared_certificate_enabled: true
     roles:
       - save_ami
   """
@@ -74,9 +73,26 @@ defmodule DeployEx.SaveAmiCertificatesTest do
   echo "old certbot key" > $archive/app.example.test/privkey1.pem
   mkdir -p $live/app.example.test/.fetch.stale
   echo "left by a killed fetch" > $live/app.example.test/.fetch.stale/privkey.pem
+  mkdir -p $live/app.example.test/.stage-dead
+  echo "left by a dead library install" > $live/app.example.test/.stage-dead/privkey.pem
   echo "key certbot renews" > $live/renewed.example.test/privkey.pem
   touch /etc/letsencrypt/renewal/renewed.example.test.conf /etc/letsencrypt/renewal/app.example.test.conf
   echo 7 > $state/app.example.test.version
+  mkdir -p $live/legacy.example.test $live/hand.example.test
+  echo "legacy key, written before the marker existed" > $live/legacy.example.test/privkey.pem
+  echo 3 > $state/legacy.example.test.version
+  echo "key somebody copied by hand" > $live/hand.example.test/privkey.pem
+  rm -f /tmp/create-image.log /tmp/create_image_fails
+  """
+
+  @seed_never_ran_the_role """
+  set -e
+  rm -rf /etc/letsencrypt /var/lib/deploy_ex /run/save-ami-certificate-stash
+  live=/etc/letsencrypt/live
+  mkdir -p $live/hand.example.test $live/renewed.example.test /etc/letsencrypt/renewal
+  echo "key somebody copied by hand" > $live/hand.example.test/privkey.pem
+  echo "key certbot renews" > $live/renewed.example.test/privkey.pem
+  touch /etc/letsencrypt/renewal/renewed.example.test.conf
   rm -f /tmp/create-image.log /tmp/create_image_fails
   """
 
@@ -107,6 +123,10 @@ defmodule DeployEx.SaveAmiCertificatesTest do
     refute during =~ "app.example.test.version", during
     refute during =~ "archive/app.example.test/privkey1.pem", during
     refute during =~ ".fetch.stale", during
+    refute during =~ ".stage-dead", during
+    refute during =~ "legacy.example.test/privkey.pem", "a host with a stored version is shared even without the marker: #{during}"
+    refute during =~ "legacy.example.test.version", during
+    assert during =~ "hand.example.test/privkey.pem", "a directory with neither marker nor version is left alone: #{during}"
     assert during =~ "renewed.example.test/privkey.pem", "a certbot lineage must be left alone: #{during}"
     assert during =~ ".deploy_ex_shared_certificate", "the marker stays in the image: #{during}"
 
@@ -117,6 +137,10 @@ defmodule DeployEx.SaveAmiCertificatesTest do
     assert mode(ctx, "/etc/letsencrypt/live/app.example.test/privkey.pem") === "600"
     assert read(ctx, "/etc/letsencrypt/live/renewed.example.test/privkey.pem") === "key certbot renews\n"
     refute exists?(ctx, "/etc/letsencrypt/live/app.example.test/.fetch.stale"), "a stale work directory is removed, not restored"
+    refute exists?(ctx, "/etc/letsencrypt/live/app.example.test/.stage-dead"), "a dead staging directory is removed, not restored"
+    assert read(ctx, "/etc/letsencrypt/live/legacy.example.test/privkey.pem") === "legacy key, written before the marker existed\n"
+    assert read(ctx, "/var/lib/deploy_ex/shared-certificate/legacy.example.test.version") === "3\n"
+    assert read(ctx, "/etc/letsencrypt/live/hand.example.test/privkey.pem") === "key somebody copied by hand\n"
     refute exists?(ctx, "/run/save-ami-certificate-stash"), output
   end
 
@@ -137,15 +161,30 @@ defmodule DeployEx.SaveAmiCertificatesTest do
     assert read(ctx, "/srv/state/app.example.test.version") === "7\n"
   end
 
-  test "without shared_certificate_enabled nothing is stripped and no strip task runs", ctx do
-    assert {output, 0} = play(ctx, [{"shared_certificate_enabled", "false"}])
+  test "the strip does not depend on shared_certificate_enabled, unset or false", ctx do
+    for extra_vars <- [[], [{"shared_certificate_enabled", "false"}]] do
+      Container.exec(ctx.container, ["bash", "-c", @seed])
+
+      assert {_output, 0} = play(ctx, extra_vars)
+
+      during = create_image_log(ctx.container)
+      refute during =~ "app.example.test/privkey.pem", "#{inspect(extra_vars)}: #{during}"
+      assert read(ctx, "/etc/letsencrypt/live/app.example.test/privkey.pem") === "privkey of the shared set\n"
+    end
+  end
+
+  test "a node that never ran the role: nothing is stripped, nothing changes, nothing is reported", ctx do
+    Container.exec(ctx.container, ["bash", "-c", @seed_never_ran_the_role])
+
+    assert {output, 0} = play(ctx)
 
     during = create_image_log(ctx.container)
-    assert during =~ "app.example.test/privkey.pem", during
-    assert during =~ "app.example.test.version", during
+    assert during =~ "hand.example.test/privkey.pem", during
+    assert during =~ "renewed.example.test/privkey.pem", during
     assert during =~ "No such file or directory", "no stash directory was created: #{during}"
-    refute output =~ ~r/changed: .*Move the shared certificate files/
-    assert output =~ "skipping"
+    assert output =~ ~r/TASK \[save_ami : Move the shared certificate files out of the image\] \**\nok:/
+    refute output =~ "stripped"
+    assert read(ctx, "/etc/letsencrypt/live/hand.example.test/privkey.pem") === "key somebody copied by hand\n"
   end
 
   test "the files are back and the play fails when create-image fails", ctx do

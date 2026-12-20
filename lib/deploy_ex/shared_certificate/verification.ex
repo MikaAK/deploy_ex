@@ -67,17 +67,31 @@ defmodule DeployEx.SharedCertificate.Verification do
 
   # CHECKS
 
-  # Nothing but certificate blocks and whitespace: a private key or any other
-  # block in a part that is written 0644 must never get as far as a file.
+  # Nothing but certificate blocks and whitespace, each of which parses as a
+  # certificate: a private key or any other block in a part that is written
+  # 0644 must never get as far as a file.
   defp check_certificate_blocks_only(pem, part, min, max) do
-    count = @certificate_block |> Regex.scan(pem) |> length()
+    blocks = @certificate_block |> Regex.scan(pem) |> List.flatten()
+    count = length(blocks)
     leftovers = Regex.split(@certificate_block, pem)
 
-    if Enum.all?(leftovers, &(String.trim(&1) === "")) and count >= min and count <= max do
+    if Enum.all?(leftovers, &(String.trim(&1) === "")) and count >= min and count <= max and
+         Enum.all?(blocks, &parses_as_certificate?/1) do
       :ok
     else
       failure(:pem_format, "#{part} is not made of certificate blocks only", %{part: part})
     end
+  end
+
+  # A block labelled CERTIFICATE whose body is something else (a key's base64)
+  # is not a certificate.
+  defp parses_as_certificate?(block) do
+    [{:Certificate, der, :not_encrypted}] = :public_key.pem_decode(block)
+    {:OTPCertificate, _tbs, _algorithm, _signature} = :public_key.pkix_decode_cert(der, :otp)
+
+    true
+  rescue
+    _ -> false
   end
 
   defp check_serial(leaf_der, set_id) do

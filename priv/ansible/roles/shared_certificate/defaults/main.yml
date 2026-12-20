@@ -23,6 +23,7 @@ shared_certificate_textfile_dir: /var/lib/prometheus/node-exporter
 shared_certificate_restart_units:
   - "{{ app_name }}"
 
-# Set to true (group vars) on nodes that use this role. save_ami and
-# prometheus_exporter do their shared-certificate work only then.
+# Only the prometheus_exporter role reads this (it adds the textfile collector
+# flag when true). save_ami does NOT: it strips every host that carries this
+# role's marker, whatever this is set to.
 shared_certificate_enabled: false

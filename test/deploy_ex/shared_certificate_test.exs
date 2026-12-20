@@ -183,6 +183,18 @@ defmodule DeployEx.SharedCertificateTest do
       assert {_from, _to, _dir_mode, 0o600} = List.last(renames)
     end
 
+    test "removes a staging directory a dead install left, before staging again", %{store: store, opts: opts, dir: dir, base: base} do
+      stale = Path.join(dir, ".stage-dead")
+      File.mkdir_p!(stale)
+      File.write!(Path.join(stale, "privkey.pem"), "left by a dead install")
+      publish(store, base)
+
+      assert {:ok, _} = SharedCertificate.fetch(@host, dir, opts)
+
+      refute File.exists?(stale)
+      assert dir |> File.ls!() |> Enum.sort() === ~w(cert.pem chain.pem fullchain.pem privkey.pem)
+    end
+
     test "reads the pointer before any part, and only that set's parts", %{store: store, opts: opts, dir: dir, base: base} do
       decoy = CertFactory.build()
       put_set(store, decoy)
@@ -316,7 +328,9 @@ defmodule DeployEx.SharedCertificateTest do
           {"text outside the blocks", "chain", :chain_with_text},
           {"another block type", "chain", :chain_with_crl},
           {"an empty chain", "chain", :empty_chain},
-          {"two certificates in cert", "cert", :two_certs}
+          {"two certificates in cert", "cert", :two_certs},
+          {"a key body labelled CERTIFICATE in chain", "chain", :chain_with_mislabelled_key},
+          {"a key body labelled CERTIFICATE in cert", "cert", :cert_mislabelled_key}
         ] do
       test "#{label} rejects the whole set before any file is written", ctx do
         %{store: store, opts: opts, dir: dir, snapshot: snapshot} = ctx
@@ -353,6 +367,10 @@ defmodule DeployEx.SharedCertificateTest do
   defp bad_part(:chain_with_crl, set), do: set.chain_pem <> "-----BEGIN X509 CRL-----\nQUJD\n-----END X509 CRL-----\n"
   defp bad_part(:empty_chain, _set), do: ""
   defp bad_part(:two_certs, set), do: set.cert_pem <> set.cert_pem
+  defp bad_part(:chain_with_mislabelled_key, set), do: set.chain_pem <> mislabel(set.privkey_pem)
+  defp bad_part(:cert_mislabelled_key, set), do: mislabel(set.privkey_pem)
+
+  defp mislabel(key_pem), do: String.replace(key_pem, "EC PRIVATE KEY", "CERTIFICATE")
 
   describe "rollback/2" do
     setup %{store: store, base: base} do

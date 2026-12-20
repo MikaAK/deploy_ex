@@ -70,6 +70,16 @@ defmodule DeployEx.SharedCertificateRoleTest do
       assert position(script, "restart_units_for_new_set\nfi") > position(script, ~s|mv -f "${WORK_DIR}/${file}"|)
     end
 
+    test "writes the marker before it reads anything or writes any key file", %{script: script} do
+      assert position(script, "\nwrite_marker\n") < position(script, ~s|ssm_get "${SET_ROOT}/current"|)
+      assert length(Regex.scan(~r/^write_marker$/m, script)) === 1
+    end
+
+    test "parses every certificate block with a bounded openssl", %{script: script} do
+      assert script =~ "timeout=5"
+      assert script =~ ~s|["openssl", "x509", "-noout"]|
+    end
+
     test "writes the marker save_ami strips by, and checks the parts hold certificates only", %{script: script} do
       assert script =~ ~s|MARKER_FILE="${LIVE_DIR}/.deploy_ex_shared_certificate"|
       assert script =~ ~s|check_certificate_blocks_only "${WORK_DIR}/cert.pem" 1 1 cert|
@@ -155,7 +165,7 @@ defmodule DeployEx.SharedCertificateRoleTest do
     end
 
     test "moves the keys away before create-image and back right after it", %{tasks: tasks} do
-      strip = index_of_name(tasks, "Move the shared certificate files out of the image")
+      strip = index_of_name(tasks, "Look for shared certificate files and move them out of the image")
       create = index_of_name(tasks, "Create AMI")
       restore = index_of_name(tasks, "Move the certificate files back right after")
 
@@ -169,17 +179,21 @@ defmodule DeployEx.SharedCertificateRoleTest do
       assert Enum.any?(block["always"], &(&1["include_tasks"] === "restore_certificates.yaml"))
     end
 
-    test "the strip and restore includes only run with shared_certificate_enabled", %{block: block, tasks: tasks} do
+    test "no variable decides the strip and restore includes: the marker alone does", %{block: block, tasks: tasks} do
       includes = Enum.filter(tasks ++ block["always"], &Map.has_key?(&1, "include_tasks"))
 
       assert length(includes) === 3
-      for task <- includes, do: assert(task["when"] === "shared_certificate_enabled | default(false) | bool")
+      for task <- includes, do: refute(Map.has_key?(task, "when"))
+
+      for file <- ~w(strip_certificates.yaml restore_certificates.yaml) do
+        refute read_role_file("save_ami/tasks/#{file}") =~ "shared_certificate_enabled"
+      end
     end
 
-    test "the strip decides by the marker, not by the renewal file" do
+    test "the strip decides by the marker or a stored pointer version, not by the renewal file" do
       strip = read_role_file("save_ami/tasks/strip_certificates.yaml")
 
-      assert strip =~ ~s|[ -e "$dir.deploy_ex_shared_certificate" ] \|\| continue|
+      assert strip =~ ~s|[ -e "$live_root/$1/.deploy_ex_shared_certificate" ] \|\| [ -e "$state_dir/$1.version" ]|
       refute strip =~ "renewal/"
       assert strip =~ ~s|"$archive_root/$name"/privkey*.pem|
       assert strip =~ "{{ save_ami_certificate_live_dir }}"

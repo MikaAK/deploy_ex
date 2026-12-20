@@ -81,22 +81,32 @@ write_metric() {
   mv -f "${metric_tmp}" "${TEXTFILE_DIR}/deploy_ex_certificate_${HOST}.prom"
 }
 
+# Renamed into place like the key files, so the order of renames shows it first.
 write_marker() {
-  : > "${MARKER_FILE}" && chmod 0600 "${MARKER_FILE}"
+  : > "${MARKER_FILE}.tmp" && chmod 0600 "${MARKER_FILE}.tmp" && mv -f "${MARKER_FILE}.tmp" "${MARKER_FILE}"
 }
 
-# Only certificate blocks and whitespace: a private key in a part that is
-# written 0644 must never get as far as a file. Names the part, never its content.
+# Only certificate blocks and whitespace, and every block must parse as an X.509
+# certificate: a private key in a part that is written 0644 must never get as
+# far as a file, whatever the block is labelled. Names the part, never its content.
 check_certificate_blocks_only() {
-  timeout 5 python3 -c '
-import re, sys
+  timeout 30 python3 -c '
+import re, subprocess, sys
 text = open(sys.argv[1]).read()
 low, high = int(sys.argv[2]), int(sys.argv[3])
 block = r"-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]*?-----END CERTIFICATE-----"
-count = len(re.findall(block, text))
-rest = re.split(block, text)
-sys.exit(0 if all(not piece.strip() for piece in rest) and low <= count <= high else 1)
-' "$1" "$2" "$3" || fail "$4 is not made of certificate blocks only"
+blocks = re.findall(block, text)
+ok = all(not piece.strip() for piece in re.split(block, text)) and low <= len(blocks) <= high
+try:
+    for pem in blocks if ok else []:
+        result = subprocess.run(["openssl", "x509", "-noout"], input=pem.encode(), capture_output=True, timeout=5)
+        if result.returncode != 0:
+            ok = False
+            break
+except subprocess.TimeoutExpired:
+    ok = False
+sys.exit(0 if ok else 1)
+' "$1" "$2" "$3" || fail "$4 is not made of certificate blocks only (or openssl timed out)"
 }
 
 # The installed files themselves, not only the serial: a foreign key or a
@@ -125,10 +135,12 @@ restart_units_for_new_set() {
 }
 
 remove_stale_work_directories() {
-  find "${LIVE_DIR}" -maxdepth 1 -type d -name '.fetch.*' -exec sh -c '
-    find "$1" -type f -exec shred -u {} +
-    rm -rf "$1"
-  ' _ {} \;
+  local stale
+  for stale in "${LIVE_DIR}"/.fetch.*; do
+    [ -d "${stale}" ] && [ ! -L "${stale}" ] || continue
+    find "${stale}" -type f -exec shred -u {} +
+    rm -rf "${stale}"
+  done
 }
 
 mkdir -p "${STATE_DIR}" "${LIVE_DIR}" || fail "could not create ${STATE_DIR} and ${LIVE_DIR}"
@@ -137,6 +149,9 @@ chmod 0700 "${STATE_DIR}"
 umask 077
 exec 9> "${STATE_DIR}/${HOST}.lock"
 flock -w 120 9 || fail "another fetch holds the lock"
+# On disk before any key file, at the first install and at every later one: a
+# killed fetch can leave a marker without a new key, never a key without a marker.
+write_marker
 remove_stale_work_directories
 
 # 1. The pointer, with its SSM Version.
@@ -165,7 +180,6 @@ if [ -n "${stored_version}" ]; then
     || fail "pointer Version ${pointer_version} is lower than the applied Version ${stored_version}"
   if [ "${pointer_version}" -eq "${stored_version}" ]; then
     if installed_set_valid "${SET_ID}"; then
-      write_marker
       write_metric
       echo "shared certificate already up to date: ${HOST} set ${SET_ID} (pointer Version ${pointer_version})"
       exit 0
@@ -223,7 +237,6 @@ if ! { printf '%s\n' "${pointer_version}" > "${VERSION_FILE}.tmp" && mv -f "${VE
   fail "installed set ${SET_ID} but could not store pointer Version ${pointer_version}"
 fi
 
-write_marker
 write_metric
 echo "shared certificate installed: ${HOST} set ${SET_ID} (pointer Version ${pointer_version})"
 if [ "${installed_serial}" != "${new_serial}" ]; then

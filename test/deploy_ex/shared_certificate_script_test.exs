@@ -56,7 +56,13 @@ defmodule DeployEx.SharedCertificateScriptTest do
     r4_empty_list_does_not_restart
     s_certificate_files_first_privkey_last
     t_aws_that_ignores_term_is_killed
-    u_stale_work_directory_is_removed
+    u_stale_work_directory_is_shredded_and_removed
+    q5_key_labelled_certificate_appended
+    q6_key_labelled_certificate_first
+    q7_key_labelled_certificate_on_one_line
+    w_marker_is_on_disk_before_any_key_file
+    x_a_fetch_killed_before_the_renames_leaves_the_old_key_and_a_marker
+    y_restart_happens_after_all_four_renames
     v_up_to_date_verifies_the_installed_pair
     f_units
   )

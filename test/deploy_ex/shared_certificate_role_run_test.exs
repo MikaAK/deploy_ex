@@ -48,6 +48,32 @@ defmodule DeployEx.SharedCertificateRoleRunTest do
       - prometheus_exporter
   """
 
+  @imds_proxy """
+  import http.server
+
+  class Handler(http.server.BaseHTTPRequestHandler):
+      def do_GET(self):
+          body = b"eu-west-1" if self.path.endswith("region") else b"i-test"
+          self.send_response(200)
+          self.send_header("Content-Length", str(len(body)))
+          self.end_headers()
+          self.wfile.write(body)
+
+  http.server.HTTPServer(("127.0.0.1", 8169), Handler).serve_forever()
+  """
+
+  @save_ami_playbook """
+  - hosts: all
+    gather_facts: true
+    environment:
+      http_proxy: "http://127.0.0.1:8169"
+    vars:
+      app_name: app
+      env: test
+    roles:
+      - save_ami
+  """
+
   @certbot_units [
     {"cert-initial.service", "[Service]\nType=oneshot\nExecStart=/bin/true\n[Install]\nWantedBy=multi-user.target\n"},
     {"cert-renewal.service", "[Service]\nType=oneshot\nExecStart=/bin/true\n"},
@@ -62,6 +88,9 @@ defmodule DeployEx.SharedCertificateRoleRunTest do
     File.write!(Path.join([workdir, "library", "apt.py"]), @apt_stub)
     File.write!(Path.join(workdir, "shared.yml"), @shared_playbook)
     File.write!(Path.join(workdir, "exporter.yml"), @exporter_playbook)
+    File.write!(Path.join(workdir, "save_ami.yml"), @save_ami_playbook)
+    File.write!(Path.join(workdir, "imds.py"), @imds_proxy)
+    File.write!(Path.join(workdir, "cloud-init"), "#!/bin/sh\nexit 0\n")
 
     container = Container.start!()
 
@@ -79,6 +108,11 @@ defmodule DeployEx.SharedCertificateRoleRunTest do
       File.write!(Path.join(workdir, unit), content)
       Container.copy_in!(container, Path.join(workdir, unit), "/etc/systemd/system/#{unit}")
     end
+
+    Container.copy_in!(container, Path.join(workdir, "imds.py"), "/opt/sc-test/imds.py")
+    Container.copy_in!(container, Path.join(workdir, "cloud-init"), "/usr/local/bin/cloud-init")
+    sh(container, "chmod 0755 /usr/local/bin/cloud-init")
+    Container.docker!(["exec", "-d", container, "python3", "/opt/sc-test/imds.py"])
 
     sh(container, "systemctl daemon-reload && systemctl enable cert-initial.service cert-renewal.timer && systemctl start app.service")
 
@@ -172,6 +206,43 @@ defmodule DeployEx.SharedCertificateRoleRunTest do
     refute status === 0
     assert output =~ "the aws CLI is not installed"
     refute out(container, "test -e /usr/local/bin/fetch-shared-certificate.sh && echo present") === "present"
+  end
+
+  describe "save_ami after the role, whatever the flag says" do
+    for {label, extra_vars} <- [{"unset", []}, {"false", [{"shared_certificate_enabled", "false"}]}] do
+      test "flag #{label}: the key is absent during create-image and back after", %{container: container} = ctx do
+        extra_vars = unquote(extra_vars)
+        publish_set!(container)
+        assert {_output, 0} = play(ctx, "shared.yml", extra_vars)
+        snapshot = out(container, "cd #{@live} && sha256sum cert.pem chain.pem fullchain.pem privkey.pem")
+        sh(container, "rm -f /tmp/create-image.log")
+
+        assert {output, 0} = play(ctx, "save_ami.yml", extra_vars)
+
+        during = out(container, "cat /tmp/create-image.log")
+        assert during =~ "#{@live}/.deploy_ex_shared_certificate", during
+        for file <- ~w(cert.pem chain.pem fullchain.pem privkey.pem), do: refute(during =~ "#{@live}/#{file}", during)
+        refute during =~ "#{@host}.version", during
+        assert out(container, "cd #{@live} && sha256sum cert.pem chain.pem fullchain.pem privkey.pem") === snapshot, output
+        assert out(container, "cat /var/lib/deploy_ex/shared-certificate/#{@host}.version") === "1"
+        refute out(container, "test -e /run/save-ami-certificate-stash && echo present") === "present"
+      end
+
+      test "flag #{label}: the key is back after a failed create-image too", %{container: container} = ctx do
+        extra_vars = unquote(extra_vars)
+        publish_set!(container)
+        assert {_output, 0} = play(ctx, "shared.yml", extra_vars)
+        snapshot = out(container, "cd #{@live} && sha256sum cert.pem chain.pem fullchain.pem privkey.pem")
+        sh(container, "rm -f /tmp/create-image.log; touch /tmp/create_image_fails")
+
+        assert {_output, status} = play(ctx, "save_ami.yml", extra_vars)
+
+        refute status === 0
+        refute out(container, "cat /tmp/create-image.log") =~ "#{@live}/privkey.pem"
+        assert out(container, "cd #{@live} && sha256sum cert.pem chain.pem fullchain.pem privkey.pem") === snapshot
+        assert out(container, "cat /var/lib/deploy_ex/shared-certificate/#{@host}.version") === "1"
+      end
+    end
   end
 
   describe "prometheus_exporter" do

@@ -22,6 +22,7 @@ defmodule DeployEx.SharedCertificate.Installation do
     rename_fn = opts[:rename_fn] || (&File.rename/2)
 
     with :ok <- make_directory(dir),
+         :ok <- remove_dead_staging_directories(dir),
          {:ok, stage_dir} <- make_staging_directory(dir) do
       try do
         with {:ok, staged} <- stage_files(stage_dir, dir, build_files(set)) do
@@ -46,6 +47,12 @@ defmodule DeployEx.SharedCertificate.Installation do
     with {:error, reason} <- File.mkdir_p(dir) do
       {:error, ErrorMessage.internal_server_error("could not create #{dir}", %{reason: reason})}
     end
+  end
+
+  # A staging directory is left behind when the VM dies mid-install; it can
+  # hold a key.
+  defp remove_dead_staging_directories(dir) do
+    dir |> Path.join(".stage-*") |> Path.wildcard(match_dot: true) |> Enum.each(&File.rm_rf/1)
   end
 
   defp make_staging_directory(dir) do

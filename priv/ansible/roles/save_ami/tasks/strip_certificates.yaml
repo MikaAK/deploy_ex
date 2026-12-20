@@ -1,13 +1,16 @@
 # An image must never contain a private key that the shared_certificate role
-# fetched. The fetch writes a marker file in the directory of every host it
-# serves; every directory with that marker is moved to a root-only directory on
-# tmpfs, together with the stored pointer versions, the old certbot archive
-# keys of that host and any work directory a killed fetch left behind, so a
-# node launched from the image starts fresh and fetches. The marker decides, not
-# the renewal file: a host whose renewal file is still there (the first fetch
-# failed, a later one worked) is stripped too. Directories without the marker
-# are certbot's own and are left alone: emptying a certbot lineage makes every
-# new node ask Let's Encrypt for a certificate again.
+# fetched. No variable decides this: the disk does. The fetch writes a marker
+# file in the directory of every host it serves, before any key file, and keeps
+# `<state>/<host>.version`; a host with either is shared. Every shared host is
+# moved to a root-only directory on tmpfs, together with the stored pointer
+# versions, that host's old certbot archive keys and any work or staging
+# directory a dead fetch left behind (those are removed, not restored), so a
+# node launched from the image starts fresh and fetches. The marker decides,
+# not the renewal file: a host whose renewal file is still there is stripped
+# too. A node that never ran the role has neither, so this only looks and
+# changes nothing (changed=false, nothing printed). Directories without either
+# are certbot's own or hand-made and are left alone: emptying a certbot lineage
+# makes every new node ask Let's Encrypt for a certificate again.
 - name: Check the shared certificate fetch timer
   command: systemctl cat shared-certificate-fetch.timer
   register: save_ami_fetch_timer_check
@@ -33,39 +36,45 @@
     live_root="{{ save_ami_certificate_live_dir }}"
     state_dir="{{ save_ami_certificate_state_dir }}"
     archive_root="$(dirname "$live_root")/archive"
-    install -d -m 0700 "$stash"
+    moved=no
+    shared_host() {
+      [ -e "$live_root/$1/.deploy_ex_shared_certificate" ] || [ -e "$state_dir/$1.version" ]
+    }
     stash_file() {
+      install -d -m 0700 "$stash" "$2"
+      moved=yes
       if [ -L "$1" ]; then
-        mv "$1" "$2"
+        mv "$1" "$2/$3"
       else
-        cp -p "$1" "$2"
+        cp -p "$1" "$2/$3"
         shred -u "$1"
       fi
     }
     for dir in "$live_root"/*/; do
       [ -d "$dir" ] || continue
       name=$(basename "$dir")
-      for stale in "$dir".fetch.*; do
-        [ -d "$stale" ] || continue
+      shared_host "$name" || continue
+      for stale in "$dir".fetch.* "$dir".stage-*; do
+        { [ -d "$stale" ] && [ ! -L "$stale" ]; } || continue
+        moved=yes
         find "$stale" -type f -exec shred -u {} +
         rm -rf "$stale"
       done
-      [ -e "$dir.deploy_ex_shared_certificate" ] || continue
       for file in cert.pem chain.pem fullchain.pem privkey.pem; do
         { [ -e "$dir$file" ] || [ -L "$dir$file" ]; } || continue
-        install -d -m 0700 "$stash/live/$name"
-        stash_file "$dir$file" "$stash/live/$name/$file"
+        stash_file "$dir$file" "$stash/live/$name" "$file"
       done
       for key in "$archive_root/$name"/privkey*.pem; do
         [ -e "$key" ] || continue
-        install -d -m 0700 "$stash/archive/$name"
-        stash_file "$key" "$stash/archive/$name/$(basename "$key")"
+        stash_file "$key" "$stash/archive/$name" "$(basename "$key")"
       done
     done
     for file in "$state_dir"/*.version; do
       [ -e "$file" ] || continue
-      install -d -m 0700 "$stash/state"
-      stash_file "$file" "$stash/state/$(basename "$file")"
+      stash_file "$file" "$stash/state" "$(basename "$file")"
     done
+    if [ "$moved" = yes ]; then echo "stripped shared certificate files"; fi
   args:
     executable: /bin/bash
+  register: save_ami_strip_result
+  changed_when: "'stripped' in save_ami_strip_result.stdout"
