@@ -1,2 +1,6 @@
 app_name: ""
 env: ""
+
+# Root-only and on tmpfs (/run), so the stashed keys are in RAM and not in the
+# disk snapshot create-image takes.
+save_ami_certificate_stash_dir: /run/save-ami-certificate-stash

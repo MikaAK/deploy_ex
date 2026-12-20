@@ -1,0 +1,56 @@
+# An image must never contain a private key that the shared_certificate role
+# fetched. Every certificate directory that certbot does not renew (no
+# /etc/letsencrypt/renewal/<name>.conf) is moved to a root-only directory on
+# tmpfs, together with the stored pointer versions, so a node launched from the
+# image starts fresh and fetches. Directories certbot renews are left alone: a
+# node that still uses the per-node letsencrypt role renews at boot only while
+# its lineage is intact, and emptying it would make every new node ask Let's
+# Encrypt for a certificate again.
+- name: Check the shared certificate fetch timer
+  command: systemctl cat shared-certificate-fetch.timer
+  register: save_ami_fetch_timer_check
+  changed_when: false
+  failed_when: false
+
+# A fetch that fires during the image would write the key back.
+- name: Stop the shared certificate fetch while the image is taken
+  systemd:
+    name: "{{ item }}"
+    state: stopped
+  loop:
+    - shared-certificate-fetch.timer
+    - shared-certificate-fetch.service
+  when: save_ami_fetch_timer_check.rc == 0
+
+# The original is overwritten before it is removed, so its blocks do not carry
+# the key into the snapshot (best effort on a copy-on-write filesystem).
+- name: Move certificate files certbot does not renew out of the image
+  shell: |
+    set -eu
+    stash="{{ save_ami_certificate_stash_dir }}"
+    install -d -m 0700 "$stash"
+    stash_file() {
+      if [ -L "$1" ]; then
+        mv "$1" "$2"
+      else
+        cp -p "$1" "$2"
+        shred -u "$1"
+      fi
+    }
+    for dir in /etc/letsencrypt/live/*/; do
+      [ -d "$dir" ] || continue
+      name=$(basename "$dir")
+      [ -f "/etc/letsencrypt/renewal/$name.conf" ] && continue
+      for file in cert.pem chain.pem fullchain.pem privkey.pem; do
+        { [ -e "$dir$file" ] || [ -L "$dir$file" ]; } || continue
+        install -d -m 0700 "$stash/live/$name"
+        stash_file "$dir$file" "$stash/live/$name/$file"
+      done
+    done
+    for file in /var/lib/deploy_ex/shared-certificate/*.version; do
+      [ -e "$file" ] || continue
+      install -d -m 0700 "$stash/state"
+      stash_file "$file" "$stash/state/$(basename "$file")"
+    done
+  args:
+    executable: /bin/bash

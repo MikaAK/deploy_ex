@@ -33,6 +33,9 @@
       changed_when: false
       failed_when: false
 
+    - name: Move certificate files that certbot does not renew out of the image
+      include_tasks: strip_certificates.yaml
+
     # The image must start nothing: the first-boot script enables and starts the
     # pinned release on a fresh node. `disable` does not stop the running
     # service. It is enabled again right after create-image returns; the
@@ -60,6 +63,9 @@
         ]'
         --no-reboot
       register: ami_creation_result
+
+    - name: Move the certificate files back right after the image id is returned
+      include_tasks: restore_certificates.yaml
 
     - name: Enable the service again right after the image id is returned, {{ app_name }}
       systemd:
@@ -116,6 +122,9 @@
       when: cleanup_result.stdout_lines | length > 0
 
   always:
+    - name: Move the certificate files back on this node
+      include_tasks: restore_certificates.yaml
+
     - name: Enable the service again on this node, {{ app_name }}
       systemd:
         name: "{{ app_name }}"

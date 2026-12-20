@@ -344,6 +344,38 @@ By default `qa.create` commits + pushes the rewrites to a QA branch, finds the m
 
 See [QA Nodes guide](guides/how-to/qa_nodes.md) for the full flow.
 
+## Shared Certificates (node side)
+
+One certificate per host name, issued elsewhere and read by every node, instead of one Let's Encrypt order per node. Nothing changes for a project that sets no `certificate_hosts`.
+
+```elixir
+config :deploy_ex,
+  certificate_hosts: %{my_app: "app.example.com"},
+  certificate_ssm_prefix: "/deploy_ex/certificates/prod",  # default: /deploy_ex/certificates/<env>
+  certificate_alert_days: 21                                # default
+```
+
+The certificate lives in AWS SSM Parameter Store. A standard parameter holds at most 4,096 bytes and a full chain can be longer, so certificate and chain are separate parameters and the node joins them into `fullchain.pem`:
+
+- `<prefix>/<host>/current` - JSON `{"set_id": "<serial in hex>", "rollback": false}`, written last
+- `<prefix>/<host>/sets/<set_id>/cert`, `chain`, `privkey` (SecureString) and `not_after`
+
+A node reads `current` first, then exactly that set. Nodes only read; the one write in this library is the rollback task below.
+
+| Task | What it does |
+|---|---|
+| `mix deploy_ex.certificates.status` | Per host: set id, notAfter, days left. Exits non-zero under `certificate_alert_days` or when a parameter is missing ("not set", never "0 days"). |
+| `mix deploy_ex.certificates.fetch --host <h> --to <dir>` | Writes `cert.pem`, `chain.pem`, `fullchain.pem` (0644) and `privkey.pem` (0600) after the checks below. For tests and by hand. |
+| `mix deploy_ex.certificates.rollback --host <h>` | Points `current` at the previous set with `"rollback": true`. Refuses when that set is missing, incomplete or expired. |
+
+Before replacing anything a node checks that the certificate's serial equals the `set_id`, the key matches the certificate, notAfter is in the future and not earlier than the installed certificate's (unless the pointer says `rollback`), and the chain validates the certificate against the system trust store. On any failure the old files stay, `ERROR: shared certificate not fetched: <reason>` is printed and logged, and the unit fails; nothing restarts the app. The node also keeps the SSM Version of `current` it last applied in `/var/lib/deploy_ex/shared-certificate/<host>.version` and refuses a pointer with a lower Version. If the parameter is deleted and created again, Versions start at 1 and every node refuses it until `rm /var/lib/deploy_ex/shared-certificate/<host>.version` is run on that node; the next fetch then applies whatever `current` says.
+
+The `shared_certificate` Ansible role installs `/usr/local/bin/fetch-shared-certificate.sh`, a oneshot `shared-certificate-fetch.service` and a daily `shared-certificate-fetch.timer` (`Persistent=false`), writes the files where apps already read them (`/etc/letsencrypt/live/<host>/`), writes `deploy_ex_certificate_not_after_seconds{host="<host>"}` for the node exporter's textfile collector, and turns off per-node certbot renewal once a first fetch has worked. Variables: `shared_certificate_host` (required), `shared_certificate_ssm_prefix`, `shared_certificate_region`. The instance role needs `ssm:GetParameter` and `ssm:GetParametersByPath` on `<prefix>/*`.
+
+`save_ami` moves every certificate directory that certbot does not renew (and the stored pointer versions) to a root-only directory on tmpfs before `create-image` and back right after it, also when `create-image` fails, so an image never contains a key this role fetched. Directories certbot renews are left in place.
+
+Set the `aws-instance` module's `fetch_shared_certificate = true` to run the fetch script once in the first-boot script, before the swap and before the certificate wait.
+
 ## Configuration
 
 ```elixir

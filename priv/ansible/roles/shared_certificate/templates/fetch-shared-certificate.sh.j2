@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+# Managed by deploy_ex (shared_certificate role). Do not edit by hand.
+#
+# Reads the pointer <prefix>/<host>/current from SSM Parameter Store, then
+# exactly that set's four parts, checks them, and only then replaces the files
+# under the live directory. Any failure keeps the old files, prints
+# "ERROR: shared certificate not fetched: <reason>", logs it and exits 1.
+set -u
+umask 022
+
+HOST="{{ shared_certificate_host }}"
+PREFIX="{{ shared_certificate_ssm_prefix }}"
+REGION="{{ shared_certificate_region }}"
+LIVE_DIR="{{ shared_certificate_live_dir }}/${HOST}"
+STATE_DIR="{{ shared_certificate_state_dir }}"
+TEXTFILE_DIR="{{ shared_certificate_textfile_dir }}"
+
+SET_ROOT="${PREFIX}/${HOST}"
+VERSION_FILE="${STATE_DIR}/${HOST}.version"
+WORK_DIR=""
+
+fail() {
+  local message="ERROR: shared certificate not fetched: $1"
+  echo "${message}"
+  logger -p user.err -t fetch-shared-certificate "${message}" || true
+  exit 1
+}
+
+cleanup() {
+  [ -n "${WORK_DIR}" ] && rm -rf "${WORK_DIR}"
+}
+trap cleanup EXIT
+
+# Every call that can block is bounded.
+ssm_get() {
+  timeout 30 aws ssm get-parameter --region "${REGION}" --name "$1" --with-decryption "${@:2}" --output text
+}
+
+# ssm_part <part> <file>: writes to the file so a failure message stays on stdout.
+ssm_part() {
+  local value
+  value=$(ssm_get "${SET_ROOT}/sets/${SET_ID}/$1" --query Parameter.Value) \
+    || fail "could not read ${SET_ROOT}/sets/${SET_ID}/$1 (SSM unreachable, no permission, or the part is missing)"
+  [ -n "${value}" ] && [ "${value}" != "None" ] || fail "${SET_ROOT}/sets/${SET_ID}/$1 is empty"
+  printf '%s\n' "${value}" > "$2"
+}
+
+normalize_hex() {
+  local hex
+  hex=$(printf '%s' "$1" | tr 'A-F' 'a-f' | sed 's/^0*//')
+  printf '%s' "${hex:-0}"
+}
+
+certificate_end_epoch() {
+  local end_line
+  end_line=$(timeout 5 openssl x509 -in "$1" -noout -enddate) || return 1
+  date -u -d "${end_line#notAfter=}" +%s
+}
+
+certificate_serial() {
+  local serial_line
+  serial_line=$(timeout 5 openssl x509 -in "$1" -noout -serial) || return 1
+  normalize_hex "${serial_line#serial=}"
+}
+
+write_metric() {
+  local end_epoch metric_tmp
+  end_epoch=$(certificate_end_epoch "${LIVE_DIR}/cert.pem") || return 0
+  (umask 022; mkdir -p "${TEXTFILE_DIR}") || return 0
+  metric_tmp=$(mktemp "${TEXTFILE_DIR}/.deploy_ex_certificate.XXXXXX") || return 0
+  {
+    echo "# HELP deploy_ex_certificate_not_after_seconds Expiry of the installed shared certificate, seconds since the epoch."
+    echo "# TYPE deploy_ex_certificate_not_after_seconds gauge"
+    echo "deploy_ex_certificate_not_after_seconds{host=\"${HOST}\"} ${end_epoch}"
+  } > "${metric_tmp}"
+  chmod 0644 "${metric_tmp}"
+  mv -f "${metric_tmp}" "${TEXTFILE_DIR}/deploy_ex_certificate_${HOST}.prom"
+}
+
+installed_set_matches() {
+  local file
+  for file in cert.pem chain.pem fullchain.pem privkey.pem; do
+    [ -f "${LIVE_DIR}/${file}" ] || return 1
+  done
+  [ "$(certificate_serial "${LIVE_DIR}/cert.pem")" = "$(normalize_hex "$1")" ]
+}
+
+mkdir -p "${STATE_DIR}" "${LIVE_DIR}" || fail "could not create ${STATE_DIR} and ${LIVE_DIR}"
+chmod 0700 "${STATE_DIR}"
+# From here on every file this script creates is private until it is chmod-ed.
+umask 077
+exec 9> "${STATE_DIR}/${HOST}.lock"
+flock -w 120 9 || fail "another fetch holds the lock"
+
+# 1. The pointer, with its SSM Version.
+pointer_line=$(ssm_get "${SET_ROOT}/current" --query 'Parameter.[Value,Version]') \
+  || fail "could not read ${SET_ROOT}/current (SSM unreachable, no permission, or no pointer)"
+pointer_value="${pointer_line%$'\t'*}"
+pointer_version="${pointer_line##*$'\t'}"
+[[ "${pointer_version}" =~ ^[0-9]+$ ]] || fail "pointer has no numeric Version"
+
+pointer_fields=$(printf '%s' "${pointer_value}" | timeout 5 python3 -c '
+import json, re, sys
+pointer = json.load(sys.stdin)
+set_id, rollback = pointer["set_id"], pointer["rollback"]
+assert isinstance(set_id, str) and re.fullmatch(r"[0-9a-f]+", set_id)
+assert isinstance(rollback, bool)
+print(set_id, "true" if rollback else "false")
+') || fail "pointer is not {\"set_id\": <hex>, \"rollback\": <bool>}"
+read -r SET_ID ROLLBACK <<< "${pointer_fields}"
+
+# 2. Replay: a pointer whose Version is lower than the one last applied is refused.
+stored_version=""
+[ -f "${VERSION_FILE}" ] && stored_version=$(tr -d '[:space:]' < "${VERSION_FILE}")
+if [ -n "${stored_version}" ]; then
+  [[ "${stored_version}" =~ ^[0-9]+$ ]] || fail "stored version in ${VERSION_FILE} is not a number"
+  [ "${pointer_version}" -ge "${stored_version}" ] \
+    || fail "pointer Version ${pointer_version} is lower than the applied Version ${stored_version}"
+  if [ "${pointer_version}" -eq "${stored_version}" ] && installed_set_matches "${SET_ID}"; then
+    write_metric
+    echo "shared certificate already up to date: ${HOST} set ${SET_ID} (pointer Version ${pointer_version})"
+    exit 0
+  fi
+fi
+
+# 3. Exactly that set's four parts, into a private work directory.
+WORK_DIR=$(mktemp -d "${LIVE_DIR}/.fetch.XXXXXX") || fail "could not create a work directory in ${LIVE_DIR}"
+ssm_part cert "${WORK_DIR}/cert.pem"
+ssm_part chain "${WORK_DIR}/chain.pem"
+ssm_part privkey "${WORK_DIR}/privkey.pem"
+ssm_part not_after "${WORK_DIR}/not_after"
+
+# 4. The checks, all before anything is replaced.
+new_serial=$(certificate_serial "${WORK_DIR}/cert.pem") || fail "cert is not a readable certificate (or openssl timed out)"
+[ "${new_serial}" = "$(normalize_hex "${SET_ID}")" ] \
+  || fail "certificate serial ${new_serial} is not the pointer's set id ${SET_ID}"
+
+cert_pubkey=$(timeout 5 openssl x509 -in "${WORK_DIR}/cert.pem" -noout -pubkey) || fail "could not read the certificate's public key"
+key_pubkey=$(timeout 5 openssl pkey -in "${WORK_DIR}/privkey.pem" -pubout) || fail "could not read the private key"
+[ "${cert_pubkey}" = "${key_pubkey}" ] || fail "private key does not match the certificate"
+
+new_end=$(certificate_end_epoch "${WORK_DIR}/cert.pem") || fail "could not read the certificate's end date"
+[ "${new_end}" -gt "$(date -u +%s)" ] || fail "certificate has expired"
+
+# An unreadable installed certificate (a FIFO, garbage) must not block a fix.
+if [ -e "${LIVE_DIR}/cert.pem" ] && installed_end=$(certificate_end_epoch "${LIVE_DIR}/cert.pem"); then
+  if [ "${new_end}" -lt "${installed_end}" ] && [ "${ROLLBACK}" != "true" ]; then
+    fail "set ${SET_ID} ends before the installed certificate and the pointer is not a rollback"
+  fi
+fi
+
+timeout 5 openssl verify -untrusted "${WORK_DIR}/chain.pem" "${WORK_DIR}/cert.pem" > "${WORK_DIR}/verify.out" 2>&1 \
+  || fail "chain does not validate the certificate: $(tr '\n' ' ' < "${WORK_DIR}/verify.out")"
+
+# 5. Install. Each file is renamed into place; fullchain.pem and privkey.pem
+# last, so an app does not read a new certificate with the old key.
+chmod 0644 "${WORK_DIR}/cert.pem" "${WORK_DIR}/chain.pem"
+chmod 0600 "${WORK_DIR}/privkey.pem"
+cat "${WORK_DIR}/cert.pem" "${WORK_DIR}/chain.pem" > "${WORK_DIR}/fullchain.pem"
+chmod 0644 "${WORK_DIR}/fullchain.pem"
+
+for file in cert.pem chain.pem fullchain.pem privkey.pem; do
+  mv -f "${WORK_DIR}/${file}" "${LIVE_DIR}/${file}" || fail "could not replace ${LIVE_DIR}/${file}"
+done
+
+if ! { printf '%s\n' "${pointer_version}" > "${VERSION_FILE}.tmp" && mv -f "${VERSION_FILE}.tmp" "${VERSION_FILE}"; }; then
+  fail "installed set ${SET_ID} but could not store pointer Version ${pointer_version}"
+fi
+
+write_metric
+echo "shared certificate installed: ${HOST} set ${SET_ID} (pointer Version ${pointer_version})"
