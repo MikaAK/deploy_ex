@@ -76,6 +76,15 @@ resource "aws_iam_role_policy" "ec2_instance_policy" {
         Resource = "arn:aws:ssm:*:*:parameter/deploy_ex/${var.environment}/*"
       },
       {
+        # postgres_database passwords are written only by Terraform; an
+        # instance must not change another app's (or its own) password.
+        Effect = "Deny"
+        Action = [
+          "ssm:PutParameter"
+        ]
+        Resource = "arn:aws:ssm:*:*:parameter/deploy_ex/${var.environment}/*/postgres_password"
+      },
+      {
         Effect = "Allow"
         Action = [
           "s3:PutObject"
