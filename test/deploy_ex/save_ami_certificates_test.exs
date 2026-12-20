@@ -12,7 +12,7 @@ defmodule DeployEx.SaveAmiCertificatesTest do
   #     mix test test/deploy_ex/save_ami_certificates_test.exs --include real_systemd
 
   @moduletag :real_systemd
-  @moduletag timeout: 600_000
+  @moduletag timeout: 120_000
 
   @roles_path Path.expand("../../priv/ansible/roles", __DIR__)
 

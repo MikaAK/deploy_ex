@@ -12,7 +12,7 @@ defmodule DeployEx.SharedCertificateScriptTest do
   # The cases themselves live in test/support/shared_certificate/script_driver.sh.
 
   @moduletag :real_systemd
-  @moduletag timeout: 600_000
+  @moduletag timeout: 120_000
 
   @role_dir Path.expand("../../priv/ansible/roles/shared_certificate", __DIR__)
   @driver Path.expand("../support/shared_certificate/script_driver.sh", __DIR__)
