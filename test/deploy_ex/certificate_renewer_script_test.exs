@@ -48,7 +48,7 @@ defmodule DeployEx.CertificateRenewerScriptTest do
     f2_no_trace_of_commands
     g_staging_and_production_prefixes_are_separate
     h_account_is_stored_once_and_restored
-    h2_account_not_stored_when_nothing_is_published
+    h2_a_failing_account_write_stops_before_a_certificate_is_issued
     j_extra_block_in_chain_refused
     j2_other_block_type_in_chain_refused
     j3_text_outside_blocks_refused
@@ -57,6 +57,7 @@ defmodule DeployEx.CertificateRenewerScriptTest do
     j6_key_of_another_set_refused
     j7_chain_of_another_ca_refused
     j8_expired_certificate_refused
+    j9_chain_without_any_block_refused
     k_set_id_and_not_after_formats
     l_ssm_unreachable_is_a_failure_not_a_first_run
     l2_pointer_naming_a_missing_set_renews
@@ -68,6 +69,11 @@ defmodule DeployEx.CertificateRenewerScriptTest do
     p_required_inputs
     q_status_pass_alerts
     r_signal_runs_the_trap_and_spaces_in_tmpdir
+    s_term_to_the_script_alone_ends_it_promptly
+    t_certbot_never_sees_aws_credentials_or_the_token
+    u_oversized_account_is_found_before_a_certificate_is_issued
+    v_modes_come_from_the_umask
+    y_retention_keeps_a_set_with_an_unreadable_not_after
   )
 
   @host "app.example.test"
