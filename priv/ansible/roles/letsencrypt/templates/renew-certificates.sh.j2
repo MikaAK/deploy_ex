@@ -12,10 +12,10 @@ set -euo pipefail
 {% if letsencrypt_use_public_ip | bool %}
 # Public-IP (standalone) path: the stored --pre-hook/--post-hook cycle nginx
 # only when a cert is actually renewed.
-certbot renew --non-interactive
+certbot renew --non-interactive "$@"
 {% else %}
 # DNS-challenge path: restart the SSL-terminating services only when a cert was
 # actually deployed, via --deploy-hook (runs once per renewed lineage).
-certbot renew --non-interactive \
+certbot renew --non-interactive "$@" \
     --deploy-hook "systemctl restart {{ letsencrypt_restart_units | join(' ') }}"
 {% endif %}

@@ -227,13 +227,33 @@
         - reload systemd
         - enable certificate initial service
 
-    - name: Add certificate check to cloud-init (if it exists)
+    # cert-initial.service is the one boot renewal; an rc.local copy of it makes
+    # two renewals race for certbot's lock. Removes the line from nodes that
+    # already have it.
+    - name: Remove certificate check from rc.local
       lineinfile:
         path: /etc/rc.local
         line: '/usr/local/bin/check-certificates.sh'
-        insertbefore: '^exit 0'
-        mode: '0755'
-        create: yes
+        state: absent
+
+    # cert-renewal.timer is the one daily renewal; the packaged certbot timers
+    # are a second and third scheduler for the same renewal.
+    - name: Check which packaged certbot renewal timers exist
+      command: systemctl is-enabled {{ item }}
+      loop:
+        - snap.certbot.renew.timer
+        - certbot.timer
+      register: packaged_certbot_timers
+      changed_when: false
+      failed_when: false
+
+    - name: Disable the packaged certbot renewal timers
+      systemd:
+        name: "{{ item.item }}"
+        enabled: false
+        state: stopped
+      loop: "{{ packaged_certbot_timers.results }}"
+      when: item.rc == 0
 
     # Apply the new units/scripts before kicking off the boot check below.
     - name: Apply pending systemd unit changes

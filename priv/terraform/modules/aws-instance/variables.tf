@@ -363,3 +363,10 @@ variable "github_repo" {
   default     = ""
   nullable    = false
 }
+
+variable "wait_for_certificate" {
+  description = "Whether the first-boot script in the launch templates waits for the boot certificate renewal before starting the app. Set false for apps whose image has no re-bake path."
+  type        = bool
+  default     = true
+  nullable    = false
+}

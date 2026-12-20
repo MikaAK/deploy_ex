@@ -27,6 +27,22 @@
     - name: Clean cloud-init state so it re-runs on new instances
       command: cloud-init clean --logs
 
+    - name: Check the service unit of {{ app_name }}
+      command: systemctl cat {{ app_name }}
+      register: app_unit_check
+      changed_when: false
+      failed_when: false
+
+    # The image must start nothing: the first-boot script enables and starts the
+    # pinned release on a fresh node. `disable` does not stop the running
+    # service. It is enabled again right after create-image returns; the
+    # always: section covers a failed create-image.
+    - name: Disable the service so the image starts no release, {{ app_name }}
+      systemd:
+        name: "{{ app_name }}"
+        enabled: false
+      when: app_unit_check.rc == 0
+
     - name: Create AMI from current instance
       command: >
         aws ec2 create-image
@@ -44,6 +60,12 @@
         ]'
         --no-reboot
       register: ami_creation_result
+
+    - name: Enable the service again right after the image id is returned, {{ app_name }}
+      systemd:
+        name: "{{ app_name }}"
+        enabled: true
+      when: app_unit_check.rc == 0
 
     - name: Parse AMI ID from result
       set_fact:
@@ -92,6 +114,13 @@
       debug:
         msg: "{{ cleanup_result.stdout_lines }}"
       when: cleanup_result.stdout_lines | length > 0
+
+  always:
+    - name: Enable the service again on this node, {{ app_name }}
+      systemd:
+        name: "{{ app_name }}"
+        enabled: true
+      when: (app_unit_check.rc | default(1)) == 0
 
   become: true
   # QA nodes must never bake app AMIs: a QA image would become the "latest app
