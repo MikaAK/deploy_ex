@@ -13,7 +13,6 @@ defmodule DeployEx.SharedCertificateRoleTest do
 
   defp read_role_file(path), do: File.read!(Path.join(@roles_dir, path))
   defp read_role_yaml(path), do: YamlElixir.read_from_file!(Path.join(@roles_dir, path))
-  defp task_names(tasks), do: Enum.map(tasks, & &1["name"])
 
   defp index_of_name(tasks, fragment) do
     Enum.find_index(tasks, &String.contains?(&1["name"], fragment))
