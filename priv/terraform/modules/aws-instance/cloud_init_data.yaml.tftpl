@@ -143,7 +143,53 @@ write_files:
       [Install]
       WantedBy=multi-user.target
       EOF
-
+%{ if wait_for_certificate }
+      # Wait for a valid certificate, not for a unit: nothing is started and no
+      # unit state is read. cert-initial, cert-renewal and the timers renew on
+      # their own. Only a live/<name> with a renewal/<name>.conf is waited for;
+      # a stale or hand-copied directory is never renewed. A missing, empty,
+      # unparseable or unreadable fullchain.pem (each read is bounded by
+      # timeout) is NOT YET: certbot replaces the live/ links with unlink then
+      # symlink, not atomically. The app starts in every case.
+      CERT_WAIT_SECONDS="$${CERT_WAIT_SECONDS:-120}"
+      CERT_DIRS=()
+      for CERT_DIR in /etc/letsencrypt/live/*/; do
+        [ -d "$${CERT_DIR}" ] || continue
+        CERT_NAME=$(basename "$${CERT_DIR}")
+        if [ -f "/etc/letsencrypt/renewal/$${CERT_NAME}.conf" ]; then
+          CERT_DIRS+=("$${CERT_DIR}")
+        else
+          echo "Skipping $${CERT_DIR}: no /etc/letsencrypt/renewal/$${CERT_NAME}.conf, certbot does not renew it"
+        fi
+      done
+      certificates_valid() {
+        local dir
+        for dir in "$${CERT_DIRS[@]}"; do
+          timeout 5 openssl x509 -checkend 300 -noout -in "$${dir}fullchain.pem" >/dev/null 2>&1 || return 1
+        done
+      }
+      if [ "$${#CERT_DIRS[@]}" -eq 0 ]; then
+        echo "No renewed Let's Encrypt certificate on this node, not waiting"
+      elif ! command -v openssl >/dev/null 2>&1; then
+        echo "WARNING: openssl not found, not waiting for the certificate"
+      else
+        CERT_WAIT_START=$SECONDS
+        CERT_OK=no
+        while true; do
+          if certificates_valid; then CERT_OK=yes; break; fi
+          [ $((SECONDS - CERT_WAIT_START)) -ge "$${CERT_WAIT_SECONDS}" ] && break
+          sleep 2
+        done
+        if [ "$${CERT_OK}" = yes ]; then
+          echo "Certificate valid after $((SECONDS - CERT_WAIT_START))s"
+        else
+          CERT_ERROR="ERROR: CERTIFICATE NOT RENEWED, starting the app with the old certificate"
+          echo "$${CERT_ERROR}"
+          echo "$${CERT_ERROR}" > /dev/console || true
+          logger -p user.err -t deploy-app "$${CERT_ERROR}" || true
+        fi
+      fi
+%{ endif }
       # Enable the unit, then start it NON-BLOCKING.
       #
       # The unit is ordered `After=cloud-init.target` (see the [Unit] block

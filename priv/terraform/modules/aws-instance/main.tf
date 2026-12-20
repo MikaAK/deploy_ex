@@ -193,6 +193,8 @@ resource "aws_instance" "ec2_instance" {
     eip_allocation_id = ""
     github_token      = var.github_token
     github_repo       = var.github_repo
+
+    wait_for_certificate = false
   })
 
   tags = merge({
@@ -514,6 +516,8 @@ resource "aws_launch_template" "ec2_lt" {
         eip_allocation_id = var.preserve_eip_for_single_instance_asg ? aws_eip.asg_preserved_eip[0].id : ""
         github_token      = var.github_token
         github_repo       = var.github_repo
+
+        wait_for_certificate = var.wait_for_certificate
       }
     )
   )
@@ -537,13 +541,16 @@ resource "aws_launch_template" "ec2_lt" {
 resource "aws_autoscaling_group" "ec2_asg" {
   count = var.enable_autoscaling && !local.use_autoscaling_templates ? 1 : 0
 
+  # health_check_grace_period: a fresh node answers the health check only after
+  # the first-boot script has started the pinned release, which waits for the
+  # certificate renewal first, so the grace must outlast that wait.
   name                      = "${local.kebab_instance_name}-asg-${var.environment}"
   min_size                  = var.autoscaling_min_size
   max_size                  = var.autoscaling_max_size
   desired_capacity          = var.autoscaling_desired_capacity
   vpc_zone_identifier       = var.instance_availability_zone != null ? [local.selected_subnet_id] : var.subnet_ids
   health_check_type         = local.enable_load_balancer ? "ELB" : "EC2"
-  health_check_grace_period = 60
+  health_check_grace_period = 300
   default_cooldown          = var.autoscaling_scale_out_cooldown
 
   target_group_arns = local.enable_load_balancer ? concat(
@@ -674,6 +681,8 @@ resource "aws_launch_template" "ec2_lt_templates" {
         eip_allocation_id = var.preserve_eip_for_single_instance_asg ? aws_eip.asg_preserved_eip[0].id : ""
         github_token      = var.github_token
         github_repo       = var.github_repo
+
+        wait_for_certificate = var.wait_for_certificate
       }
     )
   )
@@ -697,13 +706,16 @@ resource "aws_launch_template" "ec2_lt_templates" {
 resource "aws_autoscaling_group" "ec2_asg_templates" {
   for_each = local.use_autoscaling_templates ? var.autoscaling_templates : {}
 
+  # health_check_grace_period: a fresh node answers the health check only after
+  # the first-boot script has started the pinned release, which waits for the
+  # certificate renewal first, so the grace must outlast that wait.
   name                      = "${local.kebab_instance_name}-asg-${each.key}-${var.environment}"
   min_size                  = coalesce(try(each.value.min_size, null), var.autoscaling_min_size)
   max_size                  = coalesce(try(each.value.max_size, null), var.autoscaling_max_size)
   desired_capacity          = coalesce(try(each.value.desired_capacity, null), var.autoscaling_desired_capacity)
   vpc_zone_identifier       = var.instance_availability_zone != null ? [local.selected_subnet_id] : var.subnet_ids
   health_check_type         = local.enable_load_balancer ? "ELB" : "EC2"
-  health_check_grace_period = 60
+  health_check_grace_period = 300
   default_cooldown          = var.autoscaling_scale_out_cooldown
 
   target_group_arns = local.enable_load_balancer ? concat(

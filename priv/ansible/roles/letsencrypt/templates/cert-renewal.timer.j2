@@ -4,7 +4,7 @@ Requires=cert-renewal.service
 
 [Timer]
 OnCalendar={{ letsencrypt_renewal_oncalendar }}
-Persistent=true
+Persistent=false
 RandomizedDelaySec={{ letsencrypt_renewal_randomized_delay_sec }}
 
 [Install]

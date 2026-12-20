@@ -401,7 +401,7 @@ defmodule Mix.Tasks.Ansible.Build do
         Mix.shell().info([:green, "* syncing ", :reset, "ansible roles"])
       end
 
-      File.cp_r!(priv_roles, target_roles)
+      DeployEx.AnsibleRoles.sync(directory, priv_roles)
     end
 
     :ok

@@ -13,9 +13,27 @@ defmodule DeployEx.LetsencryptRoleTest do
 
   defp defaults, do: YamlElixir.read_from_file!(Path.join(@role_dir, "defaults/main.yml"))
 
-  test "the renewal deploy hook restarts the units from letsencrypt_restart_units" do
+  test "the renewal deploy hook try-restarts the units from letsencrypt_restart_units" do
     assert renew_script() =~
-             "--deploy-hook \"systemctl restart {{ letsencrypt_restart_units | join(' ') }}\""
+             "--deploy-hook \"systemctl try-restart {{ letsencrypt_restart_units | join(' ') }}\""
+  end
+
+  test "the deploy hook never uses a plain restart, which would start a stopped unit" do
+    refute renew_script() =~ ~r/systemctl restart/
+  end
+
+  test "the deploy hook is rendered only when letsencrypt_restart_units is not empty" do
+    guarded_hook =
+      ~r/\{% if letsencrypt_restart_units \| length > 0 %\}\n[^\n]*\\\n\s+--deploy-hook [^\n]*\n\{% else %\}\ncertbot renew --non-interactive "\$@"\n\{% endif %\}/
+
+    assert renew_script() =~ guarded_hook
+  end
+
+  test "the README says the hook uses try-restart and an empty list disables it" do
+    readme = File.read!(Path.join(@role_dir, "README.md"))
+
+    assert readme =~ "try-restart"
+    assert readme =~ "empty list"
   end
 
   test "letsencrypt_restart_units defaults to the app's own unit" do

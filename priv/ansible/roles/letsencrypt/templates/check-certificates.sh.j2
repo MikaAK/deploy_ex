@@ -10,4 +10,4 @@ set -euo pipefail
 # Wait for the network (and DNS / IMDS) to be ready before contacting the CA.
 sleep 30
 
-exec /usr/local/bin/renew-certificates.sh
+exec /usr/local/bin/renew-certificates.sh --no-random-sleep-on-renew

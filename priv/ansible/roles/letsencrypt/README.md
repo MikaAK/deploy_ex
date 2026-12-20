@@ -147,7 +147,8 @@ Optional environment variables can override certificate paths:
 - Check certbot logs: `journalctl -u certbot`
 
 ### Service Issues
-- Restart the app after certificate changes (the units in `letsencrypt_restart_units`, default the app's own unit):
+- The renewal deploy hook runs `systemctl try-restart` on the units in `letsencrypt_restart_units` (default the app's own unit): a running unit is restarted, a stopped one stays stopped. An empty list means no hook.
+- Restart the app by hand after certificate changes if needed:
   ```bash
   systemctl restart <app_name>
   ```
