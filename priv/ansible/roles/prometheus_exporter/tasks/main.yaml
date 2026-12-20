@@ -12,15 +12,17 @@
         name: prometheus-node-exporter
       when: prometheus_exporter.changed
 
-    # The shared_certificate role writes deploy_ex_certificate_not_after_seconds
-    # to this directory. Debian reads the exporter's flags from ARGS in
-    # /etc/default/prometheus-node-exporter; the flag is appended once and any
-    # flags already there are kept.
+    # Only with shared_certificate_enabled (default off, so a project without a
+    # shared certificate is unchanged). The shared_certificate role writes
+    # deploy_ex_certificate_not_after_seconds to this directory. Debian reads
+    # the exporter's flags from ARGS in /etc/default/prometheus-node-exporter;
+    # the flag is appended once and any flags already there are kept.
     - name: Create the textfile collector directory
       file:
         path: "{{ prometheus_exporter_textfile_dir }}"
         state: directory
         mode: "0755"
+      when: shared_certificate_enabled | default(false) | bool
 
     - name: Let the node exporter read textfile metrics
       lineinfile:
@@ -29,10 +31,11 @@
         backrefs: true
         line: 'ARGS="\1 --collector.textfile.directory={{ prometheus_exporter_textfile_dir }}"'
       register: prometheus_exporter_textfile_flag
+      when: shared_certificate_enabled | default(false) | bool
 
     - name: Restart the node exporter for the textfile flag
       systemd:
         name: prometheus-node-exporter
         state: restarted
-      when: prometheus_exporter_textfile_flag.changed
+      when: shared_certificate_enabled | default(false) | bool and prometheus_exporter_textfile_flag.changed
   become: true

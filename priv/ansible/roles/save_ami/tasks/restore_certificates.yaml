@@ -4,19 +4,30 @@
   shell: |
     set -eu
     stash="{{ save_ami_certificate_stash_dir }}"
+    live_root="{{ save_ami_certificate_live_dir }}"
+    state_dir="{{ save_ami_certificate_state_dir }}"
+    archive_root="$(dirname "$live_root")/archive"
     [ -d "$stash" ] || exit 0
     for dir in "$stash"/live/*/; do
       [ -d "$dir" ] || continue
       name=$(basename "$dir")
-      install -d -m 0755 "/etc/letsencrypt/live/$name"
+      install -d -m 0755 "$live_root/$name"
       for file in "$dir"*; do
-        mv -f "$file" "/etc/letsencrypt/live/$name/$(basename "$file")"
+        mv -f "$file" "$live_root/$name/$(basename "$file")"
+      done
+    done
+    for dir in "$stash"/archive/*/; do
+      [ -d "$dir" ] || continue
+      name=$(basename "$dir")
+      mkdir -p "$archive_root/$name"
+      for file in "$dir"*; do
+        mv -f "$file" "$archive_root/$name/$(basename "$file")"
       done
     done
     for file in "$stash"/state/*; do
       [ -e "$file" ] || continue
-      install -d -m 0700 /var/lib/deploy_ex/shared-certificate
-      mv -f "$file" "/var/lib/deploy_ex/shared-certificate/$(basename "$file")"
+      install -d -m 0700 "$state_dir"
+      mv -f "$file" "$state_dir/$(basename "$file")"
     done
     rm -rf "$stash"
   args:

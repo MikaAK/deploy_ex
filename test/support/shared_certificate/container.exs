@@ -25,6 +25,34 @@ defmodule DeployEx.Test.Container do
 
   def exec(name, args), do: docker(["exec", name | args])
 
+  @roles_path Path.expand("../../../priv/ansible/roles", __DIR__)
+
+  @doc """
+  Runs a playbook with the real roles from priv/ansible/roles against the
+  container (community.docker connection, no real inventory). Extra variables
+  are `[{name, value}]`; the module directory `library`, when given, holds
+  stand-in modules (the container has no network for apt).
+  """
+  def play(name, workdir, playbook, extra_vars \\ [], library \\ nil) do
+    extra_args = Enum.flat_map(extra_vars, fn {key, value} -> ["-e", "#{key}=#{value}"] end)
+
+    library_env = if library, do: [{"ANSIBLE_LIBRARY", library}], else: []
+
+    System.cmd(
+      "ansible-playbook",
+      ["-i", "#{name},", "-c", "community.docker.docker", "-e", "ansible_become=false",
+       "-e", "ansible_python_interpreter=/usr/bin/python3"] ++ extra_args ++ [playbook],
+      stderr_to_stdout: true,
+      env:
+        [
+          {"ANSIBLE_ROLES_PATH", @roles_path},
+          {"ANSIBLE_HOME", Path.join(workdir, "ansible-home")},
+          {"ANSIBLE_LOCAL_TEMP", Path.join(workdir, "ansible-tmp")},
+          {"ANSIBLE_NOCOLOR", "1"}
+        ] ++ library_env
+    )
+  end
+
   # docker cp does not reach tmpfs mounts, so files go under /opt.
   def copy_in!(name, source, destination), do: docker!(["cp", source, "#{name}:#{destination}"])
 

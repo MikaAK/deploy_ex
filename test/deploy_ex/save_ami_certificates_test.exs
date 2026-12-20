@@ -14,15 +14,14 @@ defmodule DeployEx.SaveAmiCertificatesTest do
   @moduletag :real_systemd
   @moduletag timeout: 120_000
 
-  @roles_path Path.expand("../../priv/ansible/roles", __DIR__)
-
   @aws_stub """
   #!/usr/bin/env bash
   case "$1 $2" in
     "ec2 create-image")
       {
         echo "create-image sees:"
-        find /etc/letsencrypt /var/lib/deploy_ex -type f 2>/dev/null | sort
+        find /etc/letsencrypt /var/lib/deploy_ex /srv/certs /srv/state -type f 2>/dev/null | sort
+        ls -d /run/save-ami-certificate-stash 2>&1
         echo "end"
       } >> /tmp/create-image.log
       if [ -e /tmp/create_image_fails ]; then echo "create-image failed" >&2; exit 1; fi
@@ -53,19 +52,31 @@ defmodule DeployEx.SaveAmiCertificatesTest do
     vars:
       app_name: my_app
       env: test
+      shared_certificate_enabled: true
     roles:
       - save_ami
   """
 
+  # app.example.test is a shared host: marker, key, stored Version, an old certbot
+  # archive key and a work directory a killed fetch left. It still has a renewal
+  # file (the first fetch failed, a later one worked). renewed.example.test is a
+  # per-node certbot lineage (no marker): its key must stay.
   @seed """
   set -e
-  live=/etc/letsencrypt/live
-  mkdir -p $live/app.example.test $live/renewed.example.test /etc/letsencrypt/renewal /var/lib/deploy_ex/shared-certificate
+  rm -rf /etc/letsencrypt /var/lib/deploy_ex /srv/certs /srv/state /run/save-ami-certificate-stash
+  live=${LIVE:-/etc/letsencrypt/live}
+  state=${STATE:-/var/lib/deploy_ex/shared-certificate}
+  archive=$(dirname $live)/archive
+  mkdir -p $live/app.example.test $live/renewed.example.test $archive/app.example.test /etc/letsencrypt/renewal $state
   for name in cert chain fullchain privkey; do echo "$name of the shared set" > $live/app.example.test/$name.pem; done
   chmod 0600 $live/app.example.test/privkey.pem
+  touch $live/app.example.test/.deploy_ex_shared_certificate
+  echo "old certbot key" > $archive/app.example.test/privkey1.pem
+  mkdir -p $live/app.example.test/.fetch.stale
+  echo "left by a killed fetch" > $live/app.example.test/.fetch.stale/privkey.pem
   echo "key certbot renews" > $live/renewed.example.test/privkey.pem
-  touch /etc/letsencrypt/renewal/renewed.example.test.conf
-  echo 7 > /var/lib/deploy_ex/shared-certificate/app.example.test.version
+  touch /etc/letsencrypt/renewal/renewed.example.test.conf /etc/letsencrypt/renewal/app.example.test.conf
+  echo 7 > $state/app.example.test.version
   rm -f /tmp/create-image.log /tmp/create_image_fails
   """
 
@@ -87,21 +98,54 @@ defmodule DeployEx.SaveAmiCertificatesTest do
     :ok
   end
 
-  test "keys that certbot does not renew are absent during create-image and back after", ctx do
+  test "a shared host is absent during create-image and back after, whatever its renewal file says", ctx do
     assert {output, 0} = play(ctx)
 
     during = create_image_log(ctx.container)
     refute during =~ "app.example.test/privkey.pem", during
     refute during =~ "app.example.test/fullchain.pem", during
     refute during =~ "app.example.test.version", during
-    assert during =~ "renewed.example.test/privkey.pem", "certbot-managed lineage must be left alone: #{during}"
+    refute during =~ "archive/app.example.test/privkey1.pem", during
+    refute during =~ ".fetch.stale", during
+    assert during =~ "renewed.example.test/privkey.pem", "a certbot lineage must be left alone: #{during}"
+    assert during =~ ".deploy_ex_shared_certificate", "the marker stays in the image: #{during}"
 
     assert read(ctx, "/etc/letsencrypt/live/app.example.test/privkey.pem") === "privkey of the shared set\n"
     assert read(ctx, "/etc/letsencrypt/live/app.example.test/fullchain.pem") === "fullchain of the shared set\n"
     assert read(ctx, "/var/lib/deploy_ex/shared-certificate/app.example.test.version") === "7\n"
+    assert read(ctx, "/etc/letsencrypt/archive/app.example.test/privkey1.pem") === "old certbot key\n"
     assert mode(ctx, "/etc/letsencrypt/live/app.example.test/privkey.pem") === "600"
     assert read(ctx, "/etc/letsencrypt/live/renewed.example.test/privkey.pem") === "key certbot renews\n"
+    refute exists?(ctx, "/etc/letsencrypt/live/app.example.test/.fetch.stale"), "a stale work directory is removed, not restored"
     refute exists?(ctx, "/run/save-ami-certificate-stash"), output
+  end
+
+  test "the paths come from the role variables", ctx do
+    Container.exec(ctx.container, ["bash", "-c", "LIVE=/srv/certs/live STATE=/srv/state; export LIVE STATE; " <> @seed])
+
+    assert {_output, 0} =
+             play(ctx, [
+               {"shared_certificate_live_dir", "/srv/certs/live"},
+               {"shared_certificate_state_dir", "/srv/state"}
+             ])
+
+    during = create_image_log(ctx.container)
+    refute during =~ "app.example.test/privkey.pem", during
+    refute during =~ "app.example.test.version", during
+    refute during =~ "archive/app.example.test/privkey1.pem", during
+    assert read(ctx, "/srv/certs/live/app.example.test/privkey.pem") === "privkey of the shared set\n"
+    assert read(ctx, "/srv/state/app.example.test.version") === "7\n"
+  end
+
+  test "without shared_certificate_enabled nothing is stripped and no strip task runs", ctx do
+    assert {output, 0} = play(ctx, [{"shared_certificate_enabled", "false"}])
+
+    during = create_image_log(ctx.container)
+    assert during =~ "app.example.test/privkey.pem", during
+    assert during =~ "app.example.test.version", during
+    assert during =~ "No such file or directory", "no stash directory was created: #{during}"
+    refute output =~ ~r/changed: .*Move the shared certificate files/
+    assert output =~ "skipping"
   end
 
   test "the files are back and the play fails when create-image fails", ctx do
@@ -112,6 +156,7 @@ defmodule DeployEx.SaveAmiCertificatesTest do
 
     refute create_image_log(ctx.container) =~ "app.example.test/privkey.pem"
     assert read(ctx, "/etc/letsencrypt/live/app.example.test/privkey.pem") === "privkey of the shared set\n"
+    assert read(ctx, "/etc/letsencrypt/archive/app.example.test/privkey1.pem") === "old certbot key\n"
     assert read(ctx, "/var/lib/deploy_ex/shared-certificate/app.example.test.version") === "7\n"
     refute exists?(ctx, "/run/save-ami-certificate-stash")
   end
@@ -151,24 +196,8 @@ defmodule DeployEx.SaveAmiCertificatesTest do
     Process.sleep(1000)
   end
 
-  defp play(%{container: container, workdir: workdir}) do
-    System.cmd(
-      "ansible-playbook",
-      [
-        "-i", "#{container},",
-        "-c", "community.docker.docker",
-        "-e", "ansible_become=false",
-        "-e", "ansible_python_interpreter=/usr/bin/python3",
-        Path.join(workdir, "playbook.yml")
-      ],
-      stderr_to_stdout: true,
-      env: [
-        {"ANSIBLE_ROLES_PATH", @roles_path},
-        {"ANSIBLE_HOME", Path.join(workdir, "ansible-home")},
-        {"ANSIBLE_LOCAL_TEMP", Path.join(workdir, "ansible-tmp")},
-        {"ANSIBLE_NOCOLOR", "1"}
-      ]
-    )
+  defp play(%{container: container, workdir: workdir}, extra_vars \\ []) do
+    Container.play(container, workdir, Path.join(workdir, "playbook.yml"), extra_vars)
   end
 
   defp create_image_log(container) do

@@ -14,9 +14,13 @@ REGION="{{ shared_certificate_region }}"
 LIVE_DIR="{{ shared_certificate_live_dir }}/${HOST}"
 STATE_DIR="{{ shared_certificate_state_dir }}"
 TEXTFILE_DIR="{{ shared_certificate_textfile_dir }}"
+RESTART_UNITS="{{ shared_certificate_restart_units | join(' ') }}"
 
 SET_ROOT="${PREFIX}/${HOST}"
 VERSION_FILE="${STATE_DIR}/${HOST}.version"
+# save_ami strips every directory that holds this marker from an image.
+MARKER_FILE="${LIVE_DIR}/.deploy_ex_shared_certificate"
+AWS_TIMEOUT="${DEPLOY_EX_AWS_TIMEOUT:-30}"
 WORK_DIR=""
 
 fail() {
@@ -33,7 +37,7 @@ trap cleanup EXIT
 
 # Every call that can block is bounded.
 ssm_get() {
-  timeout 30 aws ssm get-parameter --region "${REGION}" --name "$1" --with-decryption "${@:2}" --output text
+  timeout -k 5 "${AWS_TIMEOUT}" aws ssm get-parameter --region "${REGION}" --name "$1" --with-decryption "${@:2}" --output text
 }
 
 # ssm_part <part> <file>: writes to the file so a failure message stays on stdout.
@@ -77,12 +81,54 @@ write_metric() {
   mv -f "${metric_tmp}" "${TEXTFILE_DIR}/deploy_ex_certificate_${HOST}.prom"
 }
 
-installed_set_matches() {
+write_marker() {
+  : > "${MARKER_FILE}" && chmod 0600 "${MARKER_FILE}"
+}
+
+# Only certificate blocks and whitespace: a private key in a part that is
+# written 0644 must never get as far as a file. Names the part, never its content.
+check_certificate_blocks_only() {
+  timeout 5 python3 -c '
+import re, sys
+text = open(sys.argv[1]).read()
+low, high = int(sys.argv[2]), int(sys.argv[3])
+block = r"-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]*?-----END CERTIFICATE-----"
+count = len(re.findall(block, text))
+rest = re.split(block, text)
+sys.exit(0 if all(not piece.strip() for piece in rest) and low <= count <= high else 1)
+' "$1" "$2" "$3" || fail "$4 is not made of certificate blocks only"
+}
+
+# The installed files themselves, not only the serial: a foreign key or a
+# damaged fullchain.pem is not "up to date".
+installed_set_valid() {
   local file
   for file in cert.pem chain.pem fullchain.pem privkey.pem; do
     [ -f "${LIVE_DIR}/${file}" ] || return 1
   done
-  [ "$(certificate_serial "${LIVE_DIR}/cert.pem")" = "$(normalize_hex "$1")" ]
+  [ "$(certificate_serial "${LIVE_DIR}/cert.pem")" = "$(normalize_hex "$1")" ] || return 1
+  [ "$(timeout 5 openssl x509 -in "${LIVE_DIR}/cert.pem" -noout -pubkey)" = "$(timeout 5 openssl pkey -in "${LIVE_DIR}/privkey.pem" -pubout)" ] || return 1
+  cat "${LIVE_DIR}/cert.pem" "${LIVE_DIR}/chain.pem" | cmp -s - "${LIVE_DIR}/fullchain.pem" || return 1
+  timeout 5 openssl verify -untrusted "${LIVE_DIR}/chain.pem" "${LIVE_DIR}/cert.pem" > /dev/null 2>&1
+}
+
+# After a NEW set is installed, both renames are done, so a restarted app loads
+# a matching pair. try-restart never starts a stopped unit.
+restart_units_for_new_set() {
+  local unit
+  for unit in ${RESTART_UNITS}; do
+    timeout 60 systemctl try-restart "${unit}" || {
+      echo "WARNING: could not restart ${unit} after installing set ${SET_ID}"
+      logger -p user.warning -t fetch-shared-certificate "could not restart ${unit} after installing set ${SET_ID}" || true
+    }
+  done
+}
+
+remove_stale_work_directories() {
+  find "${LIVE_DIR}" -maxdepth 1 -type d -name '.fetch.*' -exec sh -c '
+    find "$1" -type f -exec shred -u {} +
+    rm -rf "$1"
+  ' _ {} \;
 }
 
 mkdir -p "${STATE_DIR}" "${LIVE_DIR}" || fail "could not create ${STATE_DIR} and ${LIVE_DIR}"
@@ -91,6 +137,7 @@ chmod 0700 "${STATE_DIR}"
 umask 077
 exec 9> "${STATE_DIR}/${HOST}.lock"
 flock -w 120 9 || fail "another fetch holds the lock"
+remove_stale_work_directories
 
 # 1. The pointer, with its SSM Version.
 pointer_line=$(ssm_get "${SET_ROOT}/current" --query 'Parameter.[Value,Version]') \
@@ -116,10 +163,14 @@ if [ -n "${stored_version}" ]; then
   [[ "${stored_version}" =~ ^[0-9]+$ ]] || fail "stored version in ${VERSION_FILE} is not a number"
   [ "${pointer_version}" -ge "${stored_version}" ] \
     || fail "pointer Version ${pointer_version} is lower than the applied Version ${stored_version}"
-  if [ "${pointer_version}" -eq "${stored_version}" ] && installed_set_matches "${SET_ID}"; then
-    write_metric
-    echo "shared certificate already up to date: ${HOST} set ${SET_ID} (pointer Version ${pointer_version})"
-    exit 0
+  if [ "${pointer_version}" -eq "${stored_version}" ]; then
+    if installed_set_valid "${SET_ID}"; then
+      write_marker
+      write_metric
+      echo "shared certificate already up to date: ${HOST} set ${SET_ID} (pointer Version ${pointer_version})"
+      exit 0
+    fi
+    echo "installed set ${SET_ID} does not verify, installing it again"
   fi
 fi
 
@@ -131,6 +182,9 @@ ssm_part privkey "${WORK_DIR}/privkey.pem"
 ssm_part not_after "${WORK_DIR}/not_after"
 
 # 4. The checks, all before anything is replaced.
+check_certificate_blocks_only "${WORK_DIR}/cert.pem" 1 1 cert
+check_certificate_blocks_only "${WORK_DIR}/chain.pem" 1 100 chain
+
 new_serial=$(certificate_serial "${WORK_DIR}/cert.pem") || fail "cert is not a readable certificate (or openssl timed out)"
 [ "${new_serial}" = "$(normalize_hex "${SET_ID}")" ] \
   || fail "certificate serial ${new_serial} is not the pointer's set id ${SET_ID}"
@@ -143,7 +197,9 @@ new_end=$(certificate_end_epoch "${WORK_DIR}/cert.pem") || fail "could not read 
 [ "${new_end}" -gt "$(date -u +%s)" ] || fail "certificate has expired"
 
 # An unreadable installed certificate (a FIFO, garbage) must not block a fix.
-if [ -e "${LIVE_DIR}/cert.pem" ] && installed_end=$(certificate_end_epoch "${LIVE_DIR}/cert.pem"); then
+installed_serial=""
+if [ -e "${LIVE_DIR}/cert.pem" ] && installed_serial=$(certificate_serial "${LIVE_DIR}/cert.pem") \
+  && installed_end=$(certificate_end_epoch "${LIVE_DIR}/cert.pem"); then
   if [ "${new_end}" -lt "${installed_end}" ] && [ "${ROLLBACK}" != "true" ]; then
     fail "set ${SET_ID} ends before the installed certificate and the pointer is not a rollback"
   fi
@@ -167,5 +223,9 @@ if ! { printf '%s\n' "${pointer_version}" > "${VERSION_FILE}.tmp" && mv -f "${VE
   fail "installed set ${SET_ID} but could not store pointer Version ${pointer_version}"
 fi
 
+write_marker
 write_metric
 echo "shared certificate installed: ${HOST} set ${SET_ID} (pointer Version ${pointer_version})"
+if [ "${installed_serial}" != "${new_serial}" ]; then
+  restart_units_for_new_set
+fi

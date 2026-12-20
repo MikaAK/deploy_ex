@@ -9,13 +9,13 @@
         msg: "shared_certificate_host is required when the shared_certificate role is used."
       when: shared_certificate_host | length == 0
 
+    # `command -v` is a shell builtin: the command module has no shell and would
+    # look for a program of that name.
     - name: Require the aws CLI (the awscli role installs it)
-      command: command -v aws
-      args:
-        executable: /bin/sh
+      shell: |
+        command -v aws || { echo "the aws CLI is not installed: apply the awscli role first" >&2; exit 1; }
       register: shared_certificate_aws_cli
       changed_when: false
-      failed_when: shared_certificate_aws_cli.rc != 0
 
     - name: Install the tools the fetch script needs
       apt:
@@ -81,6 +81,21 @@
       failed_when: false
       changed_when: "'shared certificate installed' in shared_certificate_first_fetch.stdout"
 
+    - name: Remove the renewal configuration so certbot never renews this host again
+      file:
+        path: "/etc/letsencrypt/renewal/{{ shared_certificate_host }}.conf"
+        state: absent
+      when: shared_certificate_first_fetch.rc == 0
+
+    # certbot's units renew every lineage on the node, not one host: they stay
+    # while any other host still has a renewal file.
+    - name: List the renewal configurations that are left
+      find:
+        paths: /etc/letsencrypt/renewal
+        patterns: "*.conf"
+      register: shared_certificate_remaining_renewals
+      when: shared_certificate_first_fetch.rc == 0
+
     - name: Check which per-node certbot renewal units exist
       command: systemctl is-enabled {{ item }}
       loop:
@@ -91,21 +106,17 @@
       register: shared_certificate_certbot_units
       changed_when: false
       failed_when: false
-      when: shared_certificate_first_fetch.rc == 0
+      when:
+        - shared_certificate_first_fetch.rc == 0
+        - shared_certificate_remaining_renewals.matched == 0
 
-    - name: Disable per-node certbot renewal
+    - name: Disable per-node certbot renewal when no host is left for it
       systemd:
         name: "{{ item.item }}"
         enabled: false
         state: stopped
       loop: "{{ shared_certificate_certbot_units.results | default([]) }}"
       when: item.rc is defined and item.rc == 0
-
-    - name: Remove the renewal configuration so certbot never renews this host again
-      file:
-        path: "/etc/letsencrypt/renewal/{{ shared_certificate_host }}.conf"
-        state: absent
-      when: shared_certificate_first_fetch.rc == 0
 
     - name: Fail the play when the first fetch failed
       fail:

@@ -44,21 +44,40 @@ defmodule DeployEx.SharedCertificateRoleTest do
 
     test "uses only plain Jinja variables, all defined in the role defaults", %{script: script} do
       defaults = read_role_yaml("shared_certificate/defaults/main.yml")
-      variables = ~r/\{\{ (\w+) \}\}/ |> Regex.scan(script) |> Enum.map(&List.last/1) |> Enum.uniq()
+      variables = ~r/\{\{ (\w+)(?: \| join\('.*?'\))? \}\}/ |> Regex.scan(script) |> Enum.map(&Enum.at(&1, 1)) |> Enum.uniq()
 
       refute script =~ ~r/\{%|\{#/
-      assert Enum.sort(variables) === Enum.sort(Map.keys(defaults))
+      assert Enum.sort(variables) === Enum.sort(Map.keys(defaults) -- ["shared_certificate_enabled"])
     end
 
     test "every openssl call is bounded by timeout", %{script: script} do
-      calls = ~r/^.*\bopenssl (?:x509|pkey|verify)\b.*$/m |> Regex.scan(script) |> List.flatten()
+      all_calls = ~r/\bopenssl (?:x509|pkey|verify)\b/ |> Regex.scan(script) |> length()
+      bounded_calls = ~r/timeout 5 openssl (?:x509|pkey|verify)\b/ |> Regex.scan(script) |> length()
 
-      assert length(calls) === 5
-      for call <- calls, do: assert(call =~ "timeout 5 openssl", call)
+      assert all_calls === 8
+      assert bounded_calls === all_calls
+    end
+
+    test "every aws call is killed after its bound when TERM is ignored", %{script: script} do
+      assert script =~ ~s|timeout -k 5 "${AWS_TIMEOUT}" aws ssm get-parameter|
+      assert length(Regex.scan(~r/\baws ssm\b/, script)) === 1
+    end
+
+    test "restarts only with try-restart, after the renames, and only for a new set", %{script: script} do
+      assert script =~ "systemctl try-restart"
+      refute script =~ ~r/systemctl restart/
+      assert script =~ ~s|if [ "${installed_serial}" != "${new_serial}" ]; then\n  restart_units_for_new_set|
+      assert position(script, "restart_units_for_new_set\nfi") > position(script, ~s|mv -f "${WORK_DIR}/${file}"|)
+    end
+
+    test "writes the marker save_ami strips by, and checks the parts hold certificates only", %{script: script} do
+      assert script =~ ~s|MARKER_FILE="${LIVE_DIR}/.deploy_ex_shared_certificate"|
+      assert script =~ ~s|check_certificate_blocks_only "${WORK_DIR}/cert.pem" 1 1 cert|
+      assert script =~ ~s|check_certificate_blocks_only "${WORK_DIR}/chain.pem" 1 100 chain|
     end
 
     test "never takes a private key from anywhere but the store", %{script: script} do
-      refute script =~ "BEGIN"
+      refute script =~ "PRIVATE KEY"
       assert script =~ "--with-decryption"
     end
   end
@@ -70,14 +89,21 @@ defmodule DeployEx.SharedCertificateRoleTest do
 
     test "turns certbot off only after the first fetch, and fails the play when it failed", %{tasks: tasks} do
       fetch = index_of_name(tasks, "Fetch the certificate once")
-      disable = index_of_name(tasks, "Disable per-node certbot renewal")
       remove_conf = index_of_name(tasks, "Remove the renewal configuration")
+      remaining = index_of_name(tasks, "List the renewal configurations that are left")
+      probe = index_of_name(tasks, "Check which per-node certbot renewal units exist")
+      disable = index_of_name(tasks, "Disable per-node certbot renewal")
       fail = index_of_name(tasks, "Fail the play when the first fetch failed")
 
-      assert fetch < disable and disable < remove_conf and remove_conf < fail
+      assert fetch < remove_conf and remove_conf < remaining and remaining < probe and probe < disable and disable < fail
       assert Enum.at(tasks, disable)["when"] =~ "item.rc"
       assert Enum.at(tasks, remove_conf)["when"] === "shared_certificate_first_fetch.rc == 0"
       assert Enum.at(tasks, fail)["when"] === "shared_certificate_first_fetch.rc != 0"
+
+      assert Enum.at(tasks, probe)["when"] === [
+               "shared_certificate_first_fetch.rc == 0",
+               "shared_certificate_remaining_renewals.matched == 0"
+             ]
     end
 
     test "removes the host's renewal configuration", %{tasks: tasks} do
@@ -101,6 +127,22 @@ defmodule DeployEx.SharedCertificateRoleTest do
       assert task["failed_when"] === false
     end
 
+    test "the aws CLI check runs in a shell, where `command -v` exists", %{tasks: tasks} do
+      task = Enum.at(tasks, index_of_name(tasks, "Require the aws CLI"))
+
+      assert Map.has_key?(task, "shell")
+      refute Map.has_key?(task, "command")
+      assert task["shell"] =~ "command -v aws"
+      assert task["shell"] =~ "the aws CLI is not installed"
+    end
+
+    test "restarts the app's own unit by default and is off for save_ami and the exporter" do
+      defaults = read_role_yaml("shared_certificate/defaults/main.yml")
+
+      assert defaults["shared_certificate_restart_units"] === ["{{ app_name }}"]
+      assert defaults["shared_certificate_enabled"] === false
+    end
+
     test "requires a host name" do
       assert read_role_yaml("shared_certificate/defaults/main.yml")["shared_certificate_host"] === ""
     end
@@ -113,7 +155,7 @@ defmodule DeployEx.SharedCertificateRoleTest do
     end
 
     test "moves the keys away before create-image and back right after it", %{tasks: tasks} do
-      strip = index_of_name(tasks, "Move certificate files that certbot does not renew out")
+      strip = index_of_name(tasks, "Move the shared certificate files out of the image")
       create = index_of_name(tasks, "Create AMI")
       restore = index_of_name(tasks, "Move the certificate files back right after")
 
@@ -127,6 +169,23 @@ defmodule DeployEx.SharedCertificateRoleTest do
       assert Enum.any?(block["always"], &(&1["include_tasks"] === "restore_certificates.yaml"))
     end
 
+    test "the strip and restore includes only run with shared_certificate_enabled", %{block: block, tasks: tasks} do
+      includes = Enum.filter(tasks ++ block["always"], &Map.has_key?(&1, "include_tasks"))
+
+      assert length(includes) === 3
+      for task <- includes, do: assert(task["when"] === "shared_certificate_enabled | default(false) | bool")
+    end
+
+    test "the strip decides by the marker, not by the renewal file" do
+      strip = read_role_file("save_ami/tasks/strip_certificates.yaml")
+
+      assert strip =~ ~s|[ -e "$dir.deploy_ex_shared_certificate" ] \|\| continue|
+      refute strip =~ "renewal/"
+      assert strip =~ ~s|"$archive_root/$name"/privkey*.pem|
+      assert strip =~ "{{ save_ami_certificate_live_dir }}"
+      assert strip =~ "{{ save_ami_certificate_state_dir }}"
+    end
+
     test "the stash is on tmpfs, so it is not in the disk snapshot" do
       defaults = read_role_yaml("save_ami/defaults/main.yaml")
 
@@ -134,11 +193,10 @@ defmodule DeployEx.SharedCertificateRoleTest do
       assert Map.take(defaults, ["app_name", "env"]) === %{"app_name" => "", "env" => ""}
     end
 
-    test "leaves directories certbot renews alone and stashes the stored pointer versions" do
+    test "stashes the stored pointer versions and shreds what it moves" do
       strip = read_role_file("save_ami/tasks/strip_certificates.yaml")
 
-      assert strip =~ ~s|[ -f "/etc/letsencrypt/renewal/$name.conf" ] && continue|
-      assert strip =~ "/var/lib/deploy_ex/shared-certificate/*.version"
+      assert strip =~ ~s|"$state_dir"/*.version|
       assert strip =~ "shred -u"
     end
   end
@@ -151,6 +209,16 @@ defmodule DeployEx.SharedCertificateRoleTest do
       assert task["lineinfile"]["backrefs"] === true
       assert task["lineinfile"]["regexp"] =~ "(?!.*collector\\.textfile\\.directory)"
       assert task["lineinfile"]["line"] =~ ~S|ARGS="\1 --collector.textfile.directory=|
+    end
+
+    test "every textfile task is gated on shared_certificate_enabled, so other projects are unchanged" do
+      tasks = read_role_yaml("prometheus_exporter/tasks/main.yaml") |> flatten_tasks()
+      [install, enable | textfile] = tasks
+
+      assert install["name"] === "Install prometheus-node-exporter"
+      assert enable["name"] === "Enable prom-node-exporter service"
+      assert length(textfile) === 3
+      for task <- textfile, do: assert(task["when"] =~ "shared_certificate_enabled | default(false) | bool")
     end
 
     test "the directory is the one the shared_certificate role writes to" do

@@ -14,6 +14,7 @@ LIVE=/etc/letsencrypt/live/$HOST
 STATE=/var/lib/deploy_ex/shared-certificate
 METRICS=/var/lib/prometheus/node-exporter
 SCRIPT=/usr/local/bin/fetch-shared-certificate.sh
+SCRIPT_NO_RESTART=/usr/local/bin/fetch-shared-certificate-no-restart.sh
 SET_BASE=$STORE$PREFIX/$HOST
 
 FAILS=0
@@ -24,6 +25,9 @@ ok() { echo "ok: $1"; }
 bad() { echo "NOT OK: $1"; FAILS=$((FAILS + 1)); }
 assert_eq() { if [ "$1" = "$2" ]; then ok "$3"; else bad "$3 (got '$1', want '$2')"; fi; }
 assert_ne() { if [ "$1" != "$2" ]; then ok "$3"; else bad "$3 (both '$1')"; fi; }
+assert_not_contains() {
+  case "$1" in *"$2"*) bad "$3 (found '$2')" ;; *) ok "$3" ;; esac
+}
 assert_contains() {
   case "$1" in *"$2"*) ok "$3" ;; *) bad "$3 (wanted '$2' in: $1)" ;; esac
 }
@@ -39,6 +43,10 @@ STORE=/tmp/store
 if [ -e /tmp/flags/aws_down ]; then
   echo "Could not connect to the endpoint URL" >&2
   exit 255
+fi
+if [ -e /tmp/flags/aws_hang_ignore_term ]; then
+  trap '' TERM
+  sleep 1000
 fi
 [ "$1 $2" = "ssm get-parameter" ] || [ "$1 $2" = "ssm get-parameters-by-path" ] || { echo "unsupported: $*" >&2; exit 2; }
 sub=$2
@@ -76,6 +84,13 @@ if [ -e /tmp/flags/openssl_hang ]; then exec sleep 1000; fi
 exec /usr/bin/openssl "$@"
 WRAPPER
   chmod 0755 /usr/local/bin/openssl
+
+  cat > /usr/local/bin/mv <<'MV'
+#!/usr/bin/env bash
+echo "$@" >> /tmp/mv.log
+exec /bin/mv "$@"
+MV
+  chmod 0755 /usr/local/bin/mv
 
   new_ca ca1
   new_ca ca2
@@ -121,9 +136,20 @@ stamp() { date -u -d "$1" +%Y%m%d%H%M%SZ; }
 # ---------------------------------------------------------------- store
 
 reset() {
+  systemctl stop app.service 2> /dev/null
+  rm -f /etc/systemd/system/app.service
+  systemctl daemon-reload
   rm -rf "$LIVE" "$STATE" "$STORE" "$METRICS" "$FLAGS"
   mkdir -p "$FLAGS" "$STORE"
 }
+
+start_app() {
+  printf '[Service]\nExecStart=/bin/sleep infinity\n' > /etc/systemd/system/app.service
+  systemctl daemon-reload
+  systemctl start app.service
+}
+app_pid() { systemctl show app.service -p MainPID --value; }
+live_files() { ls -A "$LIVE" | grep -v '^.deploy_ex_shared_certificate$'; }
 
 # set_pointer <set_id> <rollback> [version]; without a version the stored one is incremented
 set_pointer() {
@@ -157,6 +183,11 @@ run_fetch() {
   RC=$?
 }
 
+run_fetch_without_restart() {
+  OUT=$($SCRIPT_NO_RESTART 2>&1)
+  RC=$?
+}
+
 snapshot() { (cd "$LIVE" && sha256sum cert.pem chain.pem fullchain.pem privkey.pem 2>&1); }
 inodes() { (cd "$LIVE" && stat -c %i cert.pem chain.pem fullchain.pem privkey.pem 2>&1); }
 installed_serial() { /usr/bin/openssl x509 -in "$LIVE/cert.pem" -noout -serial | sed 's/serial=//' | tr 'A-F' 'a-f' | sed 's/^0*//'; }
@@ -166,7 +197,7 @@ expect_refused() { # <substring> <description>; old files must be untouched, sna
   assert_contains "$OUT" "ERROR: shared certificate not fetched:" "$2: error line on stdout"
   assert_contains "$OUT" "$1" "$2: reason names the check"
   assert_eq "$(snapshot)" "$BEFORE" "$2: old files kept"
-  assert_eq "$(ls -A "$LIVE" | wc -l)" 4 "$2: no temporary files left"
+  assert_eq "$(live_files | wc -l)" 4 "$2: no temporary files left"
 }
 
 install_old() { # <name>: install it and take the snapshot every refusal is compared against
@@ -185,7 +216,8 @@ case_a_fetch_ok() {
   run_fetch
   assert_eq "$RC" 0 "exit 0"
   assert_contains "$OUT" "shared certificate installed" "reports the install"
-  assert_eq "$(ls -A "$LIVE" | tr '\n' ' ')" "cert.pem chain.pem fullchain.pem privkey.pem " "exactly four files, no leftovers"
+  assert_eq "$(live_files | tr '\n' ' ')" "cert.pem chain.pem fullchain.pem privkey.pem " "exactly four files, no leftovers"
+  assert_eq "$(stat -c %a "$LIVE/.deploy_ex_shared_certificate")" 600 "the marker save_ami reads is there, root only"
   assert_eq "$(cat "$LIVE/cert.pem" "$LIVE/chain.pem" | sha256sum)" "$(sha256sum < "$LIVE/fullchain.pem")" "fullchain.pem is cert.pem + chain.pem byte for byte"
   assert_eq "$(sha256sum < "$LIVE/cert.pem")" "$(sha256sum < "$W/a/cert.pem")" "cert.pem is the published certificate"
   assert_eq "$(stat -c %a "$LIVE/cert.pem" "$LIVE/chain.pem" "$LIVE/fullchain.pem" | tr '\n' ' ')" "644 644 644 " "certificate files are 0644"
@@ -417,6 +449,152 @@ case_p_pointer_chooses_the_set() {
   assert_eq "$(installed_serial)" 1111 "the set the pointer names is installed, not the newest set in the store"
 }
 
+
+# A part that holds anything but certificates is rejected before a file is written.
+reject_bad_part() { # <part file in the store> <text to append> <description>
+  reset
+  issue ca1 int1 a 0abc1 "-1 day" "+60 days"
+  issue ca1 int1 b beef2 "-1 day" "+90 days"
+  install_old a
+  publish b
+  local extra=$2
+  if [ "$extra" = "@privkey@" ]; then extra=$(cat "$W/b/privkey.pem"); fi
+  printf '%s' "$extra" >> "$SET_BASE/sets/beef2/$1"
+  run_fetch
+  expect_refused "$1 is not made of certificate blocks only" "$3"
+  assert_not_contains "$OUT" "PRIVATE KEY" "$3: the key is not printed"
+  assert_eq "$(grep -c 'PRIVATE KEY' "$LIVE/chain.pem" "$LIVE/fullchain.pem" "$LIVE/cert.pem" | tr '\n' ' ')" "$LIVE/chain.pem:0 $LIVE/fullchain.pem:0 $LIVE/cert.pem:0 " "$3: no key in a world-readable file"
+}
+
+case_q_private_key_in_chain() { reject_bad_part chain "@privkey@" "private key inside chain"; }
+case_q2_private_key_in_cert() { reject_bad_part cert "@privkey@" "private key inside cert"; }
+case_q3_text_outside_blocks() { reject_bad_part chain "stray text" "text outside the blocks"; }
+case_q4_other_block_type() {
+  reject_bad_part chain "$(printf -- '-----BEGIN X509 CRL-----\nQUJD\n-----END X509 CRL-----\n')" "another block type"
+}
+
+case_r_restart_after_a_new_set() {
+  reset
+  issue ca1 int1 a 0abc1 "-1 day" "+60 days"
+  issue ca1 int1 b beef2 "-1 day" "+90 days"
+  start_app
+  local first_pid
+  first_pid=$(app_pid)
+  publish a
+  run_fetch
+  assert_eq "$RC" 0 "first install"
+  assert_ne "$(app_pid)" "$first_pid" "a fresh install restarts the running unit"
+  local second_pid
+  second_pid=$(app_pid)
+  publish b
+  run_fetch
+  assert_eq "$RC" 0 "new set installed"
+  assert_ne "$(app_pid)" "$second_pid" "a new set gives the running unit a new MainPID"
+  assert_eq "$(systemctl is-active app.service)" active "and it is running"
+}
+
+case_r2_same_set_does_not_restart() {
+  reset
+  issue ca1 int1 a 0abc1 "-1 day" "+60 days"
+  start_app
+  publish a
+  run_fetch
+  local pid
+  pid=$(app_pid)
+  run_fetch
+  assert_contains "$OUT" "already up to date" "the same pointer again is a no-op"
+  assert_eq "$(app_pid)" "$pid" "no restart for the same pointer"
+  rm "$LIVE/privkey.pem"
+  run_fetch
+  assert_contains "$OUT" "shared certificate installed" "a repaired install of the same set"
+  assert_eq "$(app_pid)" "$pid" "no restart for the same set"
+}
+
+case_r3_stopped_unit_stays_stopped() {
+  reset
+  issue ca1 int1 a 0abc1 "-1 day" "+60 days"
+  issue ca1 int1 b beef2 "-1 day" "+90 days"
+  printf '[Service]\nExecStart=/bin/sleep infinity\n' > /etc/systemd/system/app.service
+  systemctl daemon-reload
+  assert_eq "$(systemctl is-active app.service)" inactive "the unit is stopped"
+  publish a
+  run_fetch
+  publish b
+  run_fetch
+  assert_eq "$RC" 0 "new set installed"
+  assert_eq "$(systemctl is-active app.service)" inactive "a stopped unit is not started (try-restart, never restart)"
+  assert_ne "$(systemctl is-enabled app.service 2>&1 | tail -1)" enabled "and is not enabled either"
+}
+
+case_r4_empty_list_does_not_restart() {
+  reset
+  issue ca1 int1 a 0abc1 "-1 day" "+60 days"
+  issue ca1 int1 b beef2 "-1 day" "+90 days"
+  start_app
+  publish a
+  run_fetch_without_restart
+  local pid
+  pid=$(app_pid)
+  publish b
+  run_fetch_without_restart
+  assert_eq "$RC" 0 "new set installed"
+  assert_eq "$(installed_serial)" beef2 "the new certificate is in place"
+  assert_eq "$(app_pid)" "$pid" "an empty restart list restarts nothing"
+}
+
+case_s_certificate_files_first_privkey_last() {
+  reset
+  issue ca1 int1 a 0abc1 "-1 day" "+60 days"
+  publish a
+  : > /tmp/mv.log
+  run_fetch
+  assert_eq "$RC" 0 "installed"
+  assert_eq "$(awk '{print $NF}' /tmp/mv.log | grep "^$LIVE/[a-z]*\.pem$" | xargs -n1 basename | tr '\n' ' ')" \
+    "cert.pem chain.pem fullchain.pem privkey.pem " "renames: certificate files, then fullchain.pem, privkey.pem last"
+}
+
+case_t_aws_that_ignores_term_is_killed() {
+  reset
+  issue ca1 int1 a 0abc1 "-1 day" "+60 days"
+  install_old a
+  touch $FLAGS/aws_hang_ignore_term
+  local start=$SECONDS
+  OUT=$(DEPLOY_EX_AWS_TIMEOUT=2 timeout 60 $SCRIPT 2>&1)
+  RC=$?
+  local elapsed=$((SECONDS - start))
+  rm -f $FLAGS/aws_hang_ignore_term
+  if [ "$elapsed" -lt 30 ]; then ok "an aws that ignores TERM is bounded (${elapsed}s)"; else bad "took ${elapsed}s (rc $RC)"; fi
+  expect_refused "could not read" "aws hangs and ignores TERM"
+}
+
+case_u_stale_work_directory_is_removed() {
+  reset
+  issue ca1 int1 a 0abc1 "-1 day" "+60 days"
+  mkdir -p "$LIVE/.fetch.stale"
+  echo "left by a killed fetch" > "$LIVE/.fetch.stale/privkey.pem"
+  publish a
+  run_fetch
+  assert_eq "$RC" 0 "installed"
+  assert_eq "$(ls -A "$LIVE" | grep -c '^\.fetch\.')" 0 "the stale work directory is gone"
+}
+
+case_v_up_to_date_verifies_the_installed_pair() {
+  reset
+  issue ca1 int1 a 0abc1 "-1 day" "+60 days"
+  issue ca1 int1 b beef2 "-1 day" "+90 days"
+  publish a
+  run_fetch
+  cp "$W/b/privkey.pem" "$LIVE/privkey.pem"
+  run_fetch
+  assert_eq "$RC" 0 "a foreign key at the same Version"
+  assert_contains "$OUT" "does not verify" "is not 'up to date'"
+  assert_eq "$(sha256sum < "$LIVE/privkey.pem")" "$(sha256sum < "$W/a/privkey.pem")" "the published key is back"
+  echo garbage > "$LIVE/fullchain.pem"
+  run_fetch
+  assert_contains "$OUT" "does not verify" "a damaged fullchain.pem is not 'up to date'"
+  assert_eq "$(cat "$LIVE/cert.pem" "$LIVE/chain.pem" | sha256sum)" "$(sha256sum < "$LIVE/fullchain.pem")" "fullchain.pem is rebuilt"
+}
+
 case_f_units() {
   reset
   issue ca1 int1 a 0abc1 "-1 day" "+60 days"
@@ -433,12 +611,11 @@ case_f_units() {
   printf '[Service]\nExecStart=/bin/sleep infinity\n' > /etc/systemd/system/app.service
   systemctl daemon-reload
   systemctl start app.service
-  local app_pid
-  app_pid=$(systemctl show app.service -p MainPID --value)
-
   systemctl start shared-certificate-fetch.service
   assert_eq "$?" 0 "the service runs the script and succeeds"
   assert_eq "$(installed_serial)" abc1 "the unit installed the certificate"
+  local app_pid
+  app_pid=$(systemctl show app.service -p MainPID --value)
 
   touch $FLAGS/aws_down
   systemctl start shared-certificate-fetch.service
@@ -454,6 +631,12 @@ case_name=${1:-}
 if [ "$case_name" = setup ]; then
   setup
   exit 0
+fi
+# run <function> [args]: one helper of this file, for tests that drive their own steps
+if [ "$case_name" = run ]; then
+  shift
+  "$@"
+  exit $?
 fi
 "case_$case_name"
 [ "$FAILS" -eq 0 ]

@@ -23,7 +23,8 @@ defmodule DeployEx.SharedCertificateScriptTest do
     "shared_certificate_region" => "eu-west-1",
     "shared_certificate_live_dir" => "/etc/letsencrypt/live",
     "shared_certificate_state_dir" => "/var/lib/deploy_ex/shared-certificate",
-    "shared_certificate_textfile_dir" => "/var/lib/prometheus/node-exporter"
+    "shared_certificate_textfile_dir" => "/var/lib/prometheus/node-exporter",
+    "shared_certificate_restart_units" => ["app"]
   }
 
   @cases ~w(
@@ -45,6 +46,18 @@ defmodule DeployEx.SharedCertificateScriptTest do
     k_same_version_is_a_noop
     m_files_are_replaced_by_rename
     p_pointer_chooses_the_set
+    q_private_key_in_chain
+    q2_private_key_in_cert
+    q3_text_outside_blocks
+    q4_other_block_type
+    r_restart_after_a_new_set
+    r2_same_set_does_not_restart
+    r3_stopped_unit_stays_stopped
+    r4_empty_list_does_not_restart
+    s_certificate_files_first_privkey_last
+    t_aws_that_ignores_term_is_killed
+    u_stale_work_directory_is_removed
+    v_up_to_date_verifies_the_installed_pair
     f_units
   )
 
@@ -54,6 +67,11 @@ defmodule DeployEx.SharedCertificateScriptTest do
 
     File.write!(Path.join(workdir, "fetch-shared-certificate.sh"), render("fetch-shared-certificate.sh.j2"))
 
+    File.write!(
+      Path.join(workdir, "fetch-shared-certificate-no-restart.sh"),
+      render("fetch-shared-certificate.sh.j2", %{"shared_certificate_restart_units" => []})
+    )
+
     for unit <- ~w(shared-certificate-fetch.service shared-certificate-fetch.timer) do
       File.write!(Path.join([workdir, "units", unit]), render("#{unit}.j2"))
     end
@@ -62,10 +80,11 @@ defmodule DeployEx.SharedCertificateScriptTest do
     on_exit(fn -> Container.stop(container) end)
 
     Container.copy_in!(container, Path.join(workdir, "fetch-shared-certificate.sh"), "/usr/local/bin/fetch-shared-certificate.sh")
+    Container.copy_in!(container, Path.join(workdir, "fetch-shared-certificate-no-restart.sh"), "/usr/local/bin/fetch-shared-certificate-no-restart.sh")
     Container.exec(container, ["mkdir", "-p", "/opt/sc-test"])
     Container.copy_in!(container, Path.join(workdir, "units"), "/opt/sc-test/units")
     Container.copy_in!(container, @driver, "/opt/sc-test/script_driver.sh")
-    Container.exec(container, ["chmod", "0755", "/usr/local/bin/fetch-shared-certificate.sh", "/opt/sc-test/script_driver.sh"])
+    Container.exec(container, ["chmod", "0755", "/usr/local/bin/fetch-shared-certificate.sh", "/usr/local/bin/fetch-shared-certificate-no-restart.sh", "/opt/sc-test/script_driver.sh"])
 
     assert {_output, 0} = Container.exec(container, ["/opt/sc-test/script_driver.sh", "setup"])
 
@@ -82,15 +101,24 @@ defmodule DeployEx.SharedCertificateScriptTest do
     end
   end
 
-  defp render(template) do
+  defp render(template, overrides \\ %{}) do
     @role_dir
     |> Path.join("templates/#{template}")
     |> File.read!()
-    |> render_variables()
+    |> render_variables(Map.merge(@vars, overrides))
   end
 
-  defp render_variables(content) do
-    rendered = Regex.replace(~r/\{\{ (\w+) \}\}/, content, fn _match, name -> Map.fetch!(@vars, name) end)
+  # Plain `{{ name }}` and `{{ name | join(' ') }}` only: the script uses nothing else.
+  defp render_variables(content, vars) do
+    pattern = ~r/\{\{ (\w+)(?: \| join\('(.*?)'\))? \}\}/
+
+    rendered =
+      Regex.replace(pattern, content, fn match ->
+        [_whole, name | separator] = Regex.run(pattern, match)
+        value = Map.fetch!(vars, name)
+
+        if separator === [], do: value, else: Enum.join(value, hd(separator))
+      end)
 
     refute rendered =~ ~r/\{\{|\{%|\{#/, "the template uses Jinja beyond plain variables"
 

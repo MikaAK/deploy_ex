@@ -16,3 +16,13 @@ shared_certificate_state_dir: /var/lib/deploy_ex/shared-certificate
 # Must be the directory the node exporter's textfile collector reads; the
 # prometheus_exporter role adds the flag for this directory.
 shared_certificate_textfile_dir: /var/lib/prometheus/node-exporter
+
+# Units that are try-restarted after a fetch installed a NEW set, so the app
+# loads the new pair only after both files are in place. try-restart never
+# starts a stopped unit. An empty list restarts nothing.
+shared_certificate_restart_units:
+  - "{{ app_name }}"
+
+# Set to true (group vars) on nodes that use this role. save_ami and
+# prometheus_exporter do their shared-certificate work only then.
+shared_certificate_enabled: false

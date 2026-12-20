@@ -1,11 +1,13 @@
 # An image must never contain a private key that the shared_certificate role
-# fetched. Every certificate directory that certbot does not renew (no
-# /etc/letsencrypt/renewal/<name>.conf) is moved to a root-only directory on
-# tmpfs, together with the stored pointer versions, so a node launched from the
-# image starts fresh and fetches. Directories certbot renews are left alone: a
-# node that still uses the per-node letsencrypt role renews at boot only while
-# its lineage is intact, and emptying it would make every new node ask Let's
-# Encrypt for a certificate again.
+# fetched. The fetch writes a marker file in the directory of every host it
+# serves; every directory with that marker is moved to a root-only directory on
+# tmpfs, together with the stored pointer versions, the old certbot archive
+# keys of that host and any work directory a killed fetch left behind, so a
+# node launched from the image starts fresh and fetches. The marker decides, not
+# the renewal file: a host whose renewal file is still there (the first fetch
+# failed, a later one worked) is stripped too. Directories without the marker
+# are certbot's own and are left alone: emptying a certbot lineage makes every
+# new node ask Let's Encrypt for a certificate again.
 - name: Check the shared certificate fetch timer
   command: systemctl cat shared-certificate-fetch.timer
   register: save_ami_fetch_timer_check
@@ -24,10 +26,13 @@
 
 # The original is overwritten before it is removed, so its blocks do not carry
 # the key into the snapshot (best effort on a copy-on-write filesystem).
-- name: Move certificate files certbot does not renew out of the image
+- name: Move the shared certificate files out of the image
   shell: |
     set -eu
     stash="{{ save_ami_certificate_stash_dir }}"
+    live_root="{{ save_ami_certificate_live_dir }}"
+    state_dir="{{ save_ami_certificate_state_dir }}"
+    archive_root="$(dirname "$live_root")/archive"
     install -d -m 0700 "$stash"
     stash_file() {
       if [ -L "$1" ]; then
@@ -37,17 +42,27 @@
         shred -u "$1"
       fi
     }
-    for dir in /etc/letsencrypt/live/*/; do
+    for dir in "$live_root"/*/; do
       [ -d "$dir" ] || continue
       name=$(basename "$dir")
-      [ -f "/etc/letsencrypt/renewal/$name.conf" ] && continue
+      for stale in "$dir".fetch.*; do
+        [ -d "$stale" ] || continue
+        find "$stale" -type f -exec shred -u {} +
+        rm -rf "$stale"
+      done
+      [ -e "$dir.deploy_ex_shared_certificate" ] || continue
       for file in cert.pem chain.pem fullchain.pem privkey.pem; do
         { [ -e "$dir$file" ] || [ -L "$dir$file" ]; } || continue
         install -d -m 0700 "$stash/live/$name"
         stash_file "$dir$file" "$stash/live/$name/$file"
       done
+      for key in "$archive_root/$name"/privkey*.pem; do
+        [ -e "$key" ] || continue
+        install -d -m 0700 "$stash/archive/$name"
+        stash_file "$key" "$stash/archive/$name/$(basename "$key")"
+      done
     done
-    for file in /var/lib/deploy_ex/shared-certificate/*.version; do
+    for file in "$state_dir"/*.version; do
       [ -e "$file" ] || continue
       install -d -m 0700 "$stash/state"
       stash_file "$file" "$stash/state/$(basename "$file")"
