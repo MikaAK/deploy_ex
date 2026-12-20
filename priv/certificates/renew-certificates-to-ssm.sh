@@ -25,9 +25,13 @@
 #   CERTIFICATES_AWS_TIMEOUT       seconds per aws call (default 30)
 #   CERTIFICATES_CERTBOT_TIMEOUT   seconds for one certbot run (default 900)
 #
-# Needs GNU coreutils (date -d, timeout, shred), openssl, python3, tar, base64, aws, certbot.
+# Needs bash 4.4 or newer (stock macOS bash 3.2 cannot run it), GNU coreutils (date -d, timeout, shred),
+# procps (pgrep), openssl, python3, tar, base64, aws, certbot.
+# certbot runs without any AWS_* variable and without the DNS token in its environment's reach other
+# than the 0600 file it is given; aws never sees the token.
 # Never prints the token, a key or the account; never sets a shell trace.
 set -u
+# The one mechanism that makes every file and directory below private (tests pin the modes).
 umask 077
 
 MAX_PART_BYTES=4096
@@ -97,13 +101,48 @@ cleanup() {
   find "${WORK}" -type f -exec shred -u {} + 2> /dev/null
   rm -rf "${WORK}"
 }
+CHILD_PID=""
+
+tree_pids() { # <pid>: the pid and all its descendants
+  local child
+  for child in $(pgrep -P "$1" 2> /dev/null); do tree_pids "${child}"; done
+  echo "$1"
+}
+
+stop_child() {
+  [ -n "${CHILD_PID}" ] || return 0
+  local pids
+  pids=$(tree_pids "${CHILD_PID}")
+  # shellcheck disable=SC2086
+  kill -TERM ${pids} 2> /dev/null
+  sleep 1
+  # shellcheck disable=SC2086
+  kill -KILL ${pids} 2> /dev/null
+  return 0
+}
+
+on_signal() { # <exit code>
+  stop_child
+  exit "$1"
+}
+
+# bash holds a trap until a foreground command ends, so long work runs in the background and
+# is waited for: `wait` returns at once when a trapped signal arrives.
+run_in_background() {
+  local rc=0
+  "$@" &
+  CHILD_PID=$!
+  wait "${CHILD_PID}" || rc=$?
+  CHILD_PID=""
+  return "${rc}"
+}
+
 trap cleanup EXIT
-trap 'exit 143' TERM
-trap 'exit 130' INT
-trap 'exit 129' HUP
+trap 'on_signal 143' TERM
+trap 'on_signal 130' INT
+trap 'on_signal 129' HUP
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/renew-certificates.XXXXXX") || die_input "could not create a temporary directory"
-chmod 0700 "${WORK}"
 
 # ---------------------------------------------------------------- helpers
 
@@ -169,6 +208,15 @@ certificate_end_epoch() {
 
 epoch_to_iso() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
 
+# The epoch of an ISO 8601 date with an offset (what DateTime.from_iso8601/1 accepts), surrounding
+# whitespace trimmed; fails for anything else, so a lenient `date -d` phrase is never a date.
+iso_to_epoch() {
+  local value
+  value=$(printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  [[ "${value}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})$ ]] || return 1
+  date -u -d "${value}" +%s 2> /dev/null
+}
+
 # Whole days from now until the epoch, rounded down (negative once past).
 days_until() {
   local seconds=$(($1 - $(date -u +%s)))
@@ -213,14 +261,14 @@ print(set_id)
 ' 2> /dev/null
 }
 
-# not_after of a set as an epoch on stdout; 0 when it is missing or unreadable (what rollback does too).
-# Returns 1 only when SSM itself fails.
-set_not_after_epoch() { # <root> <set_id>
+# What a set's not_after is, on stdout: an epoch, "missing" (no such parameter: a set that never got
+# as far as its pointer) or "unreadable" (there, but not a date). Returns 1 only when SSM itself fails.
+set_not_after_state() { # <root> <set_id>
   local value rc=0 epoch
   value=$(ssm_value "$1/sets/$2/not_after") || rc=$?
   case "${rc}" in
-    0) epoch=$(date -u -d "${value}" +%s 2> /dev/null) && echo "${epoch}" || echo 0 ;;
-    3) echo 0 ;;
+    0) iso_to_epoch "${value}" || echo unreadable ;;
+    3) echo missing ;;
     *) return 1 ;;
   esac
 }
@@ -245,7 +293,7 @@ decide_renewal() {
     0) ;;
     *) fail "could not read ${ROOT}/sets/${set_id}/not_after, nothing issued" ;;
   esac
-  epoch=$(date -u -d "${value}" +%s 2> /dev/null) || { log "not_after of set ${set_id} is unreadable, issuing"; return 0; }
+  epoch=$(iso_to_epoch "${value}") || { log "not_after of set ${set_id} is unreadable, issuing"; return 0; }
   days=$(days_until "${epoch}")
   if [ "${days}" -lt "${RENEW_DAYS}" ]; then
     log "set ${set_id} has ${days} days left (renew under ${RENEW_DAYS}), issuing"
@@ -271,21 +319,38 @@ restore_account() {
   esac
 }
 
-# Written only together with the first set that is about to be published.
-store_account() {
-  [ "${ACCOUNT_STORED}" = true ] && return 0
-  [ -d "${CONFIG_DIR}/accounts" ] || fail "certbot left no ACME account to store"
+# A new account is registered and measured BEFORE a certificate is issued, so a refusal here never
+# throws an issued certificate away.
+register_and_store_account() {
+  run_certbot_scrubbed register --non-interactive --agree-tos --no-eff-email --email "${ACME_EMAIL}" --server "${ACME_URL}" \
+    --config-dir "${CONFIG_DIR}" --work-dir "${HOST_DIR}/work" --logs-dir "${HOST_DIR}/logs" > "${HOST_DIR}/certbot.out" 2>&1 \
+    || show_certbot_failure_and_fail "certbot could not register an ACME account, nothing issued"
+  [ -d "${CONFIG_DIR}/accounts" ] || fail "certbot left no ACME account to store, nothing issued"
   tar -czf - -C "${CONFIG_DIR}" accounts | base64 -w0 > "${HOST_DIR}/account.b64" || fail "could not pack the ACME account"
   [ "$(wc -c < "${HOST_DIR}/account.b64")" -le "${MAX_PART_BYTES}" ] \
-    || fail "the ACME account is over ${MAX_PART_BYTES} bytes: use the advanced tier for ${PREFIX}/_acme_account/accounts"
+    || fail "the ACME account is over ${MAX_PART_BYTES} bytes: use the advanced tier for ${PREFIX}/_acme_account/accounts, nothing issued"
   put_parameter "${PREFIX}/_acme_account/accounts" "${HOST_DIR}/account.b64" SecureString no-overwrite \
-    || fail "could not write ${PREFIX}/_acme_account/accounts, nothing was published"
-  log "ACME account stored"
+    || fail "could not write ${PREFIX}/_acme_account/accounts, nothing issued"
+  log "ACME account registered and stored"
 }
+
+show_certbot_failure_and_fail() { # <message>
+  echo "ERROR: ${CURRENT_HOST}: certbot failed, last lines of its output:" >&2
+  tail -n 20 "${HOST_DIR}/certbot.out" | grep -vF -f "${HOST_DIR}/redact.txt" | sed 's/^/    /' >&2
+  rm -f "${HOST_DIR}/cloudflare.ini" "${HOST_DIR}/redact.txt"
+  fail "$1"
+}
+
+# certbot gets no AWS_* variable (it needs none, and the runner's credentials must stay out of its
+# reach and its plugins') and never the DNS token variable (already unset above); a subshell, so
+# the aws calls of this script keep theirs.
+run_certbot_scrubbed() (
+  for name in $(compgen -e | grep '^AWS_'); do unset "${name}"; done
+  exec timeout -k 10 "${CERTBOT_TIMEOUT}" certbot "$@"
+)
 
 write_credentials() {
   printf 'dns_cloudflare_api_token = %s\n' "${DNS_TOKEN}" > "${HOST_DIR}/cloudflare.ini"
-  chmod 0600 "${HOST_DIR}/cloudflare.ini"
   # Lines certbot's own output may never show: the token and any key block.
   printf '%s\n%s\n' "${DNS_TOKEN}" "PRIVATE KEY" > "${HOST_DIR}/redact.txt"
 }
@@ -293,7 +358,7 @@ write_credentials() {
 run_certbot() {
   local chain_args=()
   [ -n "${PREFERRED_CHAIN}" ] && chain_args=(--preferred-chain "${PREFERRED_CHAIN}")
-  timeout -k 10 "${CERTBOT_TIMEOUT}" certbot certonly \
+  run_certbot_scrubbed certonly \
     --dns-cloudflare --dns-cloudflare-credentials "${HOST_DIR}/cloudflare.ini" \
     --key-type "${KEY_TYPE}" --cert-name "${HOST}" -d "${HOST}" \
     --non-interactive --agree-tos --no-eff-email --email "${ACME_EMAIL}" --server "${ACME_URL}" \
@@ -304,15 +369,10 @@ run_certbot() {
 
 issue_certificate() {
   mkdir -p "${CONFIG_DIR}" "${HOST_DIR}/work" "${HOST_DIR}/logs" "${HOST_DIR}/set" || fail "could not create the working directories"
-  chmod 0700 "${HOST_DIR}" "${CONFIG_DIR}" "${HOST_DIR}/set"
-  restore_account
   write_credentials
-  if ! run_certbot; then
-    echo "ERROR: ${CURRENT_HOST}: certbot failed, last lines of its output:" >&2
-    tail -n 20 "${HOST_DIR}/certbot.out" | grep -vF -f "${HOST_DIR}/redact.txt" | sed 's/^/    /' >&2
-    rm -f "${HOST_DIR}/cloudflare.ini" "${HOST_DIR}/redact.txt"
-    fail "certbot failed, nothing written"
-  fi
+  restore_account
+  [ "${ACCOUNT_STORED}" = true ] || register_and_store_account
+  run_certbot || show_certbot_failure_and_fail "certbot failed, nothing written"
   rm -f "${HOST_DIR}/cloudflare.ini" "${HOST_DIR}/redact.txt"
 }
 
@@ -373,10 +433,14 @@ publish_set() {
 
 # Keeps the set `current` names NOW (read again, an operator may have rolled back since the
 # write) and the one `mix deploy_ex.certificates.rollback` would choose for it: the other set with
-# the latest not_after (a set without one counts as 0, as there). Ties keep every tied set.
-# Within a deleted set not_after goes first, so a half-deleted set is never chosen over a whole one.
+# the latest not_after. Ties keep every tied set. Rollback refuses over a set whose not_after it cannot
+# read, so such a set is never ranked here and never deleted (kept, with a warning naming it): an
+# operator decides. A set with NO not_after was never pointed at (the pointer is written after the
+# date), so it is junk of a killed run and is deleted. Within a deleted set not_after goes last, so
+# a half-deleted set still ranks as the old set it is.
 apply_retention() {
-  local value rc=0 current_id names set_id epoch best=-1 deletable=()
+  local value rc=0 current_id names set_id state best=-1 part
+  local deletable=() unreadable=()
   declare -A epochs=()
   value=$(ssm_value "${ROOT}/current") || rc=$?
   [ "${rc}" -eq 0 ] || fail "published, but could not read ${ROOT}/current for retention: nothing deleted"
@@ -386,16 +450,26 @@ apply_retention() {
     || fail "published, but could not list ${ROOT}/sets for retention: nothing deleted"
   while read -r set_id; do
     [ -n "${set_id}" ] && [ "${set_id}" != None ] && [ "${set_id}" != "${current_id}" ] || continue
-    epochs[${set_id}]=$(set_not_after_epoch "${ROOT}" "${set_id}") || fail "published, but could not read not_after of set ${set_id}: nothing deleted"
-    [ "${epochs[${set_id}]}" -gt "${best}" ] && best=${epochs[${set_id}]}
+    state=$(set_not_after_state "${ROOT}" "${set_id}") || fail "published, but could not read not_after of set ${set_id}: nothing deleted"
+    case "${state}" in
+      missing) deletable+=("${set_id}") ;;
+      unreadable) unreadable+=("${set_id}") ;;
+      *)
+        epochs[${set_id}]=${state}
+        [ "${state}" -gt "${best}" ] && best=${state}
+        ;;
+    esac
   done < <(printf '%s\n' "${names}" | tr '\t' '\n' | sed -n 's#.*/sets/\([^/]*\)/[^/]*$#\1#p' | sort -u)
 
+  for set_id in ${unreadable[@]+"${unreadable[@]}"}; do
+    echo "WARNING: ${CURRENT_HOST}: set ${set_id} has an unreadable not_after, kept: rollback refuses until it is fixed or deleted by hand" >&2
+  done
   for set_id in "${!epochs[@]}"; do
     [ "${epochs[${set_id}]}" -lt "${best}" ] && deletable+=("${set_id}")
   done
   for set_id in ${deletable[@]+"${deletable[@]}"}; do
     [ "${set_id}" != "${current_id}" ] || continue
-    for part in not_after privkey chain cert; do
+    for part in cert chain privkey not_after; do
       delete_parameter "${ROOT}/sets/${set_id}/${part}" || fail "could not delete ${ROOT}/sets/${set_id}/${part}"
     done
     log "deleted old set ${set_id}"
@@ -426,7 +500,6 @@ process_host() {
   collect_parts
   check_part_sizes
   check_set_before_publishing
-  store_account
   publish_set
   apply_retention
 }
@@ -446,7 +519,7 @@ host_status() {
   rc=0
   value=$(ssm_value "${PREFIX}/${host}/sets/${set_id}/not_after") || rc=$?
   [ "${rc}" -eq 0 ] || { echo "${host}: ALERT set ${set_id} has no readable not_after"; return 1; }
-  epoch=$(date -u -d "${value}" +%s 2> /dev/null) || { echo "${host}: ALERT set ${set_id} has an invalid not_after"; return 1; }
+  epoch=$(iso_to_epoch "${value}") || { echo "${host}: ALERT set ${set_id} has an unreadable not_after"; return 1; }
   iso=$(epoch_to_iso "${epoch}")
   days=$(days_until "${epoch}")
   if [ "${days}" -lt "${ALERT_DAYS}" ]; then
@@ -465,14 +538,15 @@ HOST_INDEX=0
 for host in "${HOST_LIST[@]}"; do
   HOST_INDEX=$((HOST_INDEX + 1))
   echo "== ${host}"
-  # A subshell per host: a failing host never takes the next one down.
-  ( process_host "${host}" ) || failed_hosts="${failed_hosts} ${host}"
+  # A subshell per host, in the background: a failing host never takes the next one down, and a
+  # TERM to this script stops the host's whole process tree at once.
+  run_in_background process_host "${host}" || failed_hosts="${failed_hosts} ${host}"
 done
 
 echo "== status"
 status_failed=false
 for host in "${HOST_LIST[@]}"; do
-  host_status "${host}" || status_failed=true
+  run_in_background host_status "${host}" || status_failed=true
 done
 
 if [ -n "${failed_hosts}" ] || [ "${status_failed}" = true ]; then

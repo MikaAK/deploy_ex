@@ -47,8 +47,9 @@ setup() {
 STORE=/opt/store
 FLAGS=/tmp/flags
 echo "$*" >> /tmp/aws.calls
+echo "aws $(env | cut -d= -f1 | sort | tr '\n' ' ')" >> /tmp/env.log
 [ -e $FLAGS/aws_down ] && { echo "Could not connect to the endpoint URL" >&2; exit 255; }
-[ -e $FLAGS/aws_hang_ignore_term ] && { trap '' TERM; sleep 1000; }
+[ -e $FLAGS/aws_hang_ignore_term ] && { exec > /dev/null 2>&1; trap '' TERM; sleep 1000; }
 [ "$1" = ssm ] || { echo "unsupported service: $*" >&2; exit 2; }
 sub=$2
 shift 2
@@ -102,6 +103,7 @@ case "$sub" in
       file://*)
         src=${value_arg#file://}
         [ -f "$src" ] || { echo "Error parsing parameter '--value': Unable to load paramfile $value_arg" >&2; exit 252; }
+        echo "$(stat -c %a "$src") $name" >> /tmp/put_modes
         ;;
       *)
         echo "literal --value on the command line for $name" >> /tmp/literal_value_args
@@ -142,8 +144,9 @@ AWS
 
   cat > /usr/local/bin/certbot <<'CERTBOT'
 #!/usr/bin/env bash
-# Stand-in for certbot: records its arguments and the files it was given, then writes
-# a certificate made by the driver (flags/fixture, or flags/fixture.<cert-name>).
+# Stand-in for certbot: records its arguments, environment variable NAMES and the files it was
+# given. `register` creates an account only; `certonly` writes a certificate made by the driver
+# (flags/fixture, or flags/fixture.<cert-name>).
 FLAGS=/tmp/flags
 args=("$@")
 config="" cred="" name=""
@@ -155,34 +158,51 @@ while [ $# -gt 0 ]; do
     *) shift ;;
   esac
 done
+echo "certbot $(env | cut -d= -f1 | sort | tr '\n' ' ')" >> /tmp/env.log
+echo $$ > /tmp/certbot.pid
 {
   printf 'ARGV'
   printf ' [%s]' "${args[@]}"
   echo
   echo "CONFIG_DIR $config"
+} >> /tmp/certbot.calls
+
+account_dir=$(find "$config/accounts" -mindepth 3 -maxdepth 3 -type d 2> /dev/null | head -1)
+if [ "${args[0]}" = register ]; then
+  echo "REGISTER" >> /tmp/ops.log
+  account_dir=$config/accounts/acme-v02.api.letsencrypt.org/directory/0123abcd
+  mkdir -p "$account_dir"
+  echo "{\"body\": {}, \"uri\": \"https://acme.example.test/acct/1\"}" > "$account_dir/regr.json"
+  echo "{\"creation_host\": \"example\"}" > "$account_dir/meta.json"
+  if [ -e $FLAGS/account_big ]; then
+    head -c 6000 /dev/urandom | base64 -w0 > "$account_dir/private_key.json"
+  else
+    echo "{\"ACCOUNT_KEY_MARKER\": \"$RANDOM$RANDOM$RANDOM\"}" > "$account_dir/private_key.json"
+  fi
+  echo "ACCOUNT registered $(sha256sum < "$account_dir/private_key.json" | cut -c1-16)" >> /tmp/certbot.calls
+  exit 0
+fi
+
+{
   echo "CRED $cred"
   echo "CRED_MODE $(stat -c %a "$cred")"
   echo "CRED_DIR_MODE $(stat -c %a "$(dirname "$cred")")"
+  echo "WORK_DIR_MODE $(stat -c %a "$(dirname "$(dirname "$cred")")")"
   echo "CRED_CONTENT $(cat "$cred")"
 } >> /tmp/certbot.calls
 echo "CERTBOT $name" >> /tmp/ops.log
-if [ -e $FLAGS/certbot_hang ]; then trap '' TERM; sleep 1000; fi
+if [ -e $FLAGS/certbot_hang ]; then exec > /dev/null 2>&1; trap '' TERM; sleep 1000; fi
 if [ -e $FLAGS/certbot_fail ] || [ -e "$FLAGS/certbot_fail.$name" ]; then
   echo "Challenge failed for domain $name" >&2
   echo "dns_cloudflare_api_token = $(sed 's/^[^=]*= //' "$cred")" >&2
   echo "-----BEGIN PRIVATE KEY-----" >&2
   exit 1
 fi
-account_dir=$(find "$config/accounts" -mindepth 3 -maxdepth 3 -type d 2> /dev/null | head -1)
 if [ -n "$account_dir" ]; then
   echo "ACCOUNT restored $(sha256sum < "$account_dir/private_key.json" | cut -c1-16)" >> /tmp/certbot.calls
 else
-  account_dir=$config/accounts/acme-v02.api.letsencrypt.org/directory/0123abcd
-  mkdir -p "$account_dir"
-  echo "{\"body\": {}, \"uri\": \"https://acme.example.test/acct/1\"}" > "$account_dir/regr.json"
-  echo "{\"creation_host\": \"example\"}" > "$account_dir/meta.json"
-  echo "{\"ACCOUNT_KEY_MARKER\": \"$RANDOM$RANDOM$RANDOM\"}" > "$account_dir/private_key.json"
-  echo "ACCOUNT registered $(sha256sum < "$account_dir/private_key.json" | cut -c1-16)" >> /tmp/certbot.calls
+  echo "certonly found no account" >&2
+  exit 1
 fi
 fixture=$(cat "$FLAGS/fixture.$name" 2> /dev/null || cat "$FLAGS/fixture")
 source_dir=/tmp/pki/$fixture
@@ -192,6 +212,7 @@ mkdir -p "$archive" "$live"
 cp "$source_dir/cert.pem" "$archive/cert1.pem"
 cp "$source_dir/chain.pem" "$archive/chain1.pem"
 cp "$source_dir/privkey.pem" "$archive/privkey1.pem"
+chmod 0644 "$archive/privkey1.pem"
 cat "$archive/cert1.pem" "$archive/chain1.pem" > "$archive/fullchain1.pem"
 for file in cert chain fullchain privkey; do ln -sf "../../archive/$name/${file}1.pem" "$live/$file.pem"; done
 echo "Successfully received certificate."
@@ -203,11 +224,22 @@ CERTBOT
 # flags/openssl_hang holds a glob matched against the arguments: only those calls hang, and ignore TERM.
 if [ -s /tmp/flags/openssl_hang ]; then
   # shellcheck disable=SC2254
-  case "$*" in $(cat /tmp/flags/openssl_hang)) trap '' TERM; sleep 1000 ;; esac
+  case "$*" in $(cat /tmp/flags/openssl_hang)) exec > /dev/null 2>&1; trap '' TERM; sleep 1000 ;; esac
 fi
 exec /usr/bin/openssl "$@"
 WRAPPER
   chmod 0755 /usr/local/bin/openssl
+
+  cat > /usr/local/bin/python3 <<'PYWRAPPER'
+#!/usr/bin/env bash
+# flags/python_hang holds a glob matched against the arguments: only those calls hang, and ignore TERM.
+if [ -s /tmp/flags/python_hang ]; then
+  # shellcheck disable=SC2254
+  case "$*" in $(cat /tmp/flags/python_hang)) exec > /dev/null 2>&1; trap '' TERM; sleep 1000 ;; esac
+fi
+exec /usr/bin/python3 "$@"
+PYWRAPPER
+  chmod 0755 /usr/local/bin/python3
 
   new_ca ca1
   new_ca ca2
@@ -255,8 +287,10 @@ set_id_of() { cat "$W/$1/set_id"; }
 # ---------------------------------------------------------------- helpers
 
 reset() {
+  # hung stand-ins that ignore TERM outlive a killed script; they hold no pipe, but are cleared here
+  pkill -KILL -x sleep 2> /dev/null
   rm -rf "$STORE" "$FLAGS" "$LIVE" "$STATE" "$METRICS" /tmp/ops.log /tmp/aws.calls /tmp/certbot.calls \
-    /tmp/put_count /tmp/delete_count /tmp/literal_value_args /tmp/spaced
+    /tmp/put_count /tmp/delete_count /tmp/literal_value_args /tmp/spaced /tmp/env.log /tmp/put_modes /tmp/certbot.pid
   mkdir -p "$FLAGS" "$STORE"
   default_env
 }
@@ -298,7 +332,10 @@ set_ids() { ls "$PBASE/$HOST/sets" 2> /dev/null | tr '\n' ' '; }
 pointer() { cat "$PBASE/$HOST/current" 2> /dev/null; }
 pointer_version() { cat "$PBASE/$HOST/current.version" 2> /dev/null; }
 set_parts() { ls "$PBASE/$HOST/sets/$1" 2> /dev/null | grep -v '\.\(version\|type\)$' | tr '\n' ' '; }
-certbot_arg_line() { grep '^ARGV' /tmp/certbot.calls | head -1; }
+certbot_arg_line() { grep '^ARGV \[certonly\]' /tmp/certbot.calls | head -1; }
+register_arg_line() { grep '^ARGV \[register\]' /tmp/certbot.calls | head -1; }
+# parameters written that are not the ACME account (the account is written before a certificate is issued)
+set_puts() { puts | grep -v '/_acme_account/'; }
 
 # publish <fixture> [rollback]: what an earlier run of the renewer would have left in the store
 publish() {
@@ -315,7 +352,7 @@ publish() {
 }
 
 expect_nothing_written() { # <description>
-  assert_eq "$(puts | wc -l | tr -d ' ')" 0 "$1: no parameter written"
+  assert_eq "$(set_puts | wc -l | tr -d ' ')" 0 "$1: no set part and no pointer written"
   assert_eq "$(deletes | wc -l | tr -d ' ')" 0 "$1: no parameter deleted"
 }
 
@@ -337,8 +374,8 @@ case_a_no_pointer_set_first_pointer_last() {
   run_renewer
   assert_eq "$RC" 0 "exit 0"
   local set=$ROOT/sets/abc1
-  assert_eq "$(ops_line)" "CERTBOT $HOST | PUT $PREFIX/_acme_account/accounts SecureString no-overwrite alias/aws/ssm | PUT $set/cert String no-overwrite - | PUT $set/chain String no-overwrite - | PUT $set/privkey SecureString no-overwrite alias/aws/ssm | PUT $set/not_after String no-overwrite - | PUT $ROOT/current String overwrite -" \
-    "certbot, account, the four parts without overwrite, the pointer last with overwrite"
+  assert_eq "$(ops_line)" "REGISTER | PUT $PREFIX/_acme_account/accounts SecureString no-overwrite alias/aws/ssm | CERTBOT $HOST | PUT $set/cert String no-overwrite - | PUT $set/chain String no-overwrite - | PUT $set/privkey SecureString no-overwrite alias/aws/ssm | PUT $set/not_after String no-overwrite - | PUT $ROOT/current String overwrite -" \
+    "register, account, certbot, the four parts without overwrite, the pointer last with overwrite"
   assert_eq "$(sha256sum < "$PBASE/$HOST/sets/abc1/cert")" "$(sha256sum < "$W/a/cert.pem")" "cert stored byte-equal"
   assert_eq "$(sha256sum < "$PBASE/$HOST/sets/abc1/chain")" "$(sha256sum < "$W/a/chain.pem")" "chain stored byte-equal"
   assert_eq "$(sha256sum < "$PBASE/$HOST/sets/abc1/privkey")" "$(sha256sum < "$W/a/privkey.pem")" "privkey stored byte-equal"
@@ -364,7 +401,14 @@ case_a2_certbot_arguments() {
     assert_contains "$line" "$token" "certbot gets $token"
   done
   assert_not_contains "$line" "--preferred-chain" "no preferred chain unless asked for"
+  local register_line
+  register_line=$(register_arg_line)
+  for token in "[register]" "[--non-interactive]" "[--agree-tos]" "[--email] [acme@example.test]" "[--server] [https://acme-v02.api.letsencrypt.org/directory]"; do
+    assert_contains "$register_line" "$token" "register gets $token"
+  done
+  assert_not_contains "$register_line" "--dns-cloudflare" "register needs no DNS plugin"
   assert_not_contains "$line" "$FAKE_TOKEN" "the token is not in certbot's arguments"
+  assert_eq "$(grep '^WORK_DIR_MODE' /tmp/certbot.calls | cut -d' ' -f2)" 700 "the temporary directory is 0700"
   assert_contains "$(grep '^CRED_CONTENT' /tmp/certbot.calls)" "dns_cloudflare_api_token = $FAKE_TOKEN" "the credential file holds the token"
   assert_eq "$(grep '^CRED_MODE' /tmp/certbot.calls | cut -d' ' -f2)" 600 "the credential file is 0600"
   assert_eq "$(grep '^CRED_DIR_MODE' /tmp/certbot.calls | cut -d' ' -f2)" 700 "its directory is 0700"
@@ -431,7 +475,7 @@ case_c_oversized_part_nothing_written_next_host_goes_on() {
   assert_contains "$OUT" "advanced tier" "says which tier to use"
   assert_contains "$OUT" "chain is" "names the part"
   assert_eq "$(puts | grep -c "/$HOST/")" 0 "nothing written for the oversized host"
-  assert_contains "$(ops_line)" "CERTBOT $HOST | CERTBOT $HOST2 |" "nothing at all, not even the account, between the two certbot runs"
+  assert_not_contains "$(ops_line)" "PUT $PREFIX/$HOST/" "no put under the oversized host's name"
   assert_absent "$PBASE/$HOST" "no directory for the oversized host in the store"
   assert_eq "$(cat "$PBASE/$HOST2/current")" '{"set_id": "beef2", "rollback": false}' "the next host was published"
   assert_eq "$(certbot_runs)" 2 "both hosts were tried"
@@ -476,7 +520,7 @@ case_d_certbot_fails_nothing_written_and_temp_removed() {
   expect_nothing_written "certbot failed"
   assert_eq "$(certbot_runs)" 1 "certbot was called"
   local config cred work
-  config=$(grep '^CONFIG_DIR' /tmp/certbot.calls | cut -d' ' -f2-)
+  config=$(grep '^CONFIG_DIR' /tmp/certbot.calls | tail -1 | cut -d' ' -f2-)
   cred=$(grep '^CRED ' /tmp/certbot.calls | cut -d' ' -f2-)
   work=$(dirname "$(dirname "$config")")
   assert_absent "$cred" "the credential file is gone"
@@ -499,8 +543,8 @@ case_e_retention_keeps_current_and_previous() {
   assert_eq "$(set_ids)" "abc1 beef2 " "after run 2: both sets"
   use_fixture c; run_renewer; assert_eq "$RC" 0 "run 3"
   assert_eq "$(set_ids)" "beef2 c0de3 " "after run 3: current and previous only"
-  assert_eq "$(deletes | tr '\n' ' ')" "$ROOT/sets/abc1/not_after $ROOT/sets/abc1/privkey $ROOT/sets/abc1/chain $ROOT/sets/abc1/cert " \
-    "the oldest set went, not_after first so a half-deleted set is never a rollback target"
+  assert_eq "$(deletes | tr '\n' ' ')" "$ROOT/sets/abc1/cert $ROOT/sets/abc1/chain $ROOT/sets/abc1/privkey $ROOT/sets/abc1/not_after " \
+    "the oldest set went, not_after last so a half-deleted set still ranks as the old set it is"
   use_fixture d; run_renewer; assert_eq "$RC" 0 "run 4"
   assert_eq "$(set_ids)" "c0de3 d00d4 " "after run 4: current and previous only"
   assert_eq "$(pointer)" '{"set_id": "d00d4", "rollback": false}' "pointer on the newest"
@@ -600,21 +644,21 @@ case_h_account_is_stored_once_and_restored() {
   rm -f /tmp/ops.log
   use_fixture b; run_renewer
   assert_eq "$RC" 0 "second run exit 0"
-  assert_eq "$(grep -c '^ACCOUNT' /tmp/certbot.calls)" 2 "two certbot runs recorded"
+  assert_eq "$(grep -c '^ACCOUNT registered' /tmp/certbot.calls)" 1 "only the first run registered an account"
   assert_eq "$(grep '^ACCOUNT' /tmp/certbot.calls | tail -1)" "ACCOUNT restored $registered" "second run: the same account key came back"
   assert_eq "$(puts | grep -c "_acme_account")" 0 "second run: the account is not written again"
 }
 
-case_h2_account_not_stored_when_nothing_is_published() {
+case_h2_a_failing_account_write_stops_before_a_certificate_is_issued() {
   reset
   issue ca1 int1 a abc1 "-1 day" "+60 days"
   use_fixture a
-  touch $FLAGS/fail_put
   echo 1 > $FLAGS/fail_put
   run_renewer
   assert_eq "$RC" 1 "account write fails: exit 1"
   assert_contains "$OUT" "could not write $PREFIX/_acme_account/accounts" "names the parameter"
-  assert_eq "$(puts | wc -l | tr -d ' ')" 0 "and then no set and no pointer"
+  assert_eq "$(certbot_runs)" 0 "no certificate was issued to be thrown away"
+  assert_eq "$(puts | wc -l | tr -d ' ')" 0 "and nothing was written"
 }
 
 bad_fixture_case() { # <description> <substring> <function that damages $W/bad>
@@ -630,7 +674,7 @@ bad_fixture_case() { # <description> <substring> <function that damages $W/bad>
   assert_eq "$RC" 1 "$1: exit 1"
   assert_contains "$OUT" "$2" "$1: reason named"
   expect_nothing_written "$1"
-  assert_absent "$PBASE" "$1: store untouched"
+  assert_absent "$PBASE/$HOST" "$1: nothing under the host"
   assert_not_contains "$OUT" "$(sed -n 2p "$W/good/privkey.pem" | cut -c1-24)" "$1: no key text printed"
 }
 
@@ -650,7 +694,9 @@ case_j4_block_that_is_not_a_certificate_refused() { bad_fixture_case "garbage ce
 case_j5_second_block_in_cert_refused() { bad_fixture_case "two blocks in cert" "cert is not made of certificate blocks only" damage_cert_with_second_block; }
 case_j6_key_of_another_set_refused() { bad_fixture_case "key of another set" "private key does not match" damage_key_of_another_set; }
 case_j7_chain_of_another_ca_refused() { bad_fixture_case "chain of another CA" "chain does not validate" damage_chain_of_another_ca; }
-case_j8_expired_certificate_refused() { bad_fixture_case "expired certificate" "certificate has expired" damage_cert_expired; }
+case_j8_expired_certificate_refused() { bad_fixture_case "expired certificate" "certificate has expired, nothing written" damage_cert_expired; }
+damage_chain_without_a_block() { printf '\n' > "$W/bad/chain.pem"; }
+case_j9_chain_without_any_block_refused() { bad_fixture_case "chain without a block" "chain is not made of certificate blocks only" damage_chain_without_a_block; }
 
 case_k_set_id_and_not_after_formats() {
   reset
@@ -726,10 +772,37 @@ case_n_every_external_call_is_bounded() {
     start=$SECONDS
     run_renewer
     rm -f $FLAGS/openssl_hang
-    if [ $((SECONDS - start)) -lt 60 ]; then ok "openssl '$pattern' that ignores TERM: bounded ($((SECONDS - start))s)"; else bad "openssl '$pattern' hang took $((SECONDS - start))s"; fi
+    # The python wrapper around the block check has its own bound of 30 s; the inner openssl call
+    # must end well before it.
+    if [ $((SECONDS - start)) -lt 20 ]; then ok "openssl '$pattern' that ignores TERM: bounded ($((SECONDS - start))s)"; else bad "openssl '$pattern' hang took $((SECONDS - start))s"; fi
     assert_eq "$RC" 1 "openssl '$pattern' hang: exit 1"
     expect_nothing_written "openssl '$pattern' hang"
   done
+
+  # python3: the block check (no pointer yet) and the pointer parser (a published pointer)
+  reset
+  issue ca1 int1 a abc1 "-1 day" "+20 days"
+  issue ca1 int1 b beef2 "-1 day" "+90 days"
+  use_fixture b
+  printf '%s' '*subprocess*' > $FLAGS/python_hang
+  start=$SECONDS
+  run_renewer
+  rm -f $FLAGS/python_hang
+  if [ $((SECONDS - start)) -lt 60 ]; then ok "python3 block check that ignores TERM: bounded ($((SECONDS - start))s)"; else bad "python3 block check hang took $((SECONDS - start))s"; fi
+  assert_eq "$RC" 1 "python3 block check hang: exit 1"
+  expect_nothing_written "python3 block check hang"
+
+  reset
+  issue ca1 int1 a abc1 "-1 day" "+20 days"
+  issue ca1 int1 b beef2 "-1 day" "+90 days"
+  publish a
+  use_fixture b
+  printf '%s' '*fullmatch*' > $FLAGS/python_hang
+  start=$SECONDS
+  run_renewer
+  rm -f $FLAGS/python_hang
+  if [ $((SECONDS - start)) -lt 60 ]; then ok "python3 pointer parser that ignores TERM: bounded ($((SECONDS - start))s)"; else bad "python3 pointer parser hang took $((SECONDS - start))s"; fi
+  assert_eq "$RC" 1 "python3 pointer parser hang: exit 1"
 }
 
 case_p_required_inputs() {
@@ -793,9 +866,8 @@ case_r_signal_runs_the_trap_and_spaces_in_tmpdir() {
   local pairs=() key
   for key in "${!RENV[@]}"; do pairs+=("$key=${RENV[$key]}"); done
   env -i PATH="$PATH" HOME=/root "${pairs[@]}" bash -c 'echo $$ > "$1"; exec "$2"' _ "$FLAGS/renewer_pid" "$SCRIPT" > /tmp/spaced/out 2>&1 &
-  local waited=0
-  until [ -s /tmp/certbot.calls ] || [ "$waited" -gt 50 ]; do sleep 0.2; waited=$((waited + 1)); done
-  assert_present "$(grep '^CONFIG_DIR' /tmp/certbot.calls | cut -d' ' -f2-)" "the temporary directory exists while certbot runs"
+  wait_for_op '^CERTBOT'
+  assert_present "$(grep '^CONFIG_DIR' /tmp/certbot.calls | tail -1 | cut -d' ' -f2-)" "the temporary directory exists while certbot runs"
   kill -TERM "$(cat $FLAGS/renewer_pid)"
   wait $!
   RC=$?
@@ -810,6 +882,136 @@ case_r_signal_runs_the_trap_and_spaces_in_tmpdir() {
   run_renewer
   assert_eq "$RC" 0 "success with a space in TMPDIR: exit 0"
   assert_eq "$(ls -A "/tmp/spaced/with space" | wc -l | tr -d ' ')" 0 "nothing left after a success either"
+}
+
+# start_renewer_in_background: the script as a background job; its pid is in flags/renewer_pid
+start_renewer_in_background() {
+  local pairs=() key
+  for key in "${!RENV[@]}"; do pairs+=("$key=${RENV[$key]}"); done
+  env -i PATH="$PATH" HOME=/root "${pairs[@]}" bash -c 'echo $$ > "$1"; exec "$2"' _ "$FLAGS/renewer_pid" "$SCRIPT" > /tmp/spaced/out 2>&1 &
+  RENEWER_BG=$!
+}
+
+wait_for_op() { # <extended regex matched against /tmp/ops.log>
+  local waited=0
+  until grep -qE "$1" /tmp/ops.log 2> /dev/null || [ "$waited" -gt 100 ]; do sleep 0.1; waited=$((waited + 1)); done
+}
+
+wait_for_file() { # <file>
+  local waited=0
+  until [ -s "$1" ] || [ "$waited" -gt 100 ]; do sleep 0.1; waited=$((waited + 1)); done
+}
+
+case_s_term_to_the_script_alone_ends_it_promptly() {
+  local start elapsed pid
+  reset
+  issue ca1 int1 a abc1 "-1 day" "+60 days"
+  use_fixture a
+  mkdir -p /tmp/spaced
+  RENV[CERTIFICATES_CERTBOT_TIMEOUT]=60
+  touch $FLAGS/certbot_hang
+  start_renewer_in_background
+  wait_for_op '^CERTBOT'
+  sleep 0.5
+  pid=$(cat /tmp/certbot.pid)
+  start=$SECONDS
+  kill -TERM "$(cat $FLAGS/renewer_pid)"
+  wait $RENEWER_BG
+  RC=$?
+  elapsed=$((SECONDS - start))
+  rm -f $FLAGS/certbot_hang
+  if [ "$elapsed" -lt 10 ]; then ok "certbot running: TERM to the script alone ended it in ${elapsed}s"; else bad "TERM took ${elapsed}s with a 60 s certbot bound"; fi
+  assert_eq "$RC" 143 "exit 143"
+  if kill -0 "$pid" 2> /dev/null; then bad "certbot (pid $pid) is still alive"; else ok "certbot was stopped with it"; fi
+  assert_absent "$(grep '^CONFIG_DIR' /tmp/certbot.calls | tail -1 | cut -d' ' -f2- | xargs dirname | xargs dirname)" "the temporary directory is gone"
+  expect_nothing_written "terminated"
+
+  reset
+  issue ca1 int1 a abc1 "-1 day" "+60 days"
+  use_fixture a
+  RENV[CERTIFICATES_AWS_TIMEOUT]=60
+  touch $FLAGS/aws_hang_ignore_term
+  mkdir -p /tmp/spaced
+  start_renewer_in_background
+  wait_for_file /tmp/aws.calls
+  sleep 0.5
+  start=$SECONDS
+  kill -TERM "$(cat $FLAGS/renewer_pid)"
+  wait $RENEWER_BG
+  RC=$?
+  elapsed=$((SECONDS - start))
+  rm -f $FLAGS/aws_hang_ignore_term
+  if [ "$elapsed" -lt 10 ]; then ok "aws running: TERM to the script alone ended it in ${elapsed}s"; else bad "TERM took ${elapsed}s with a 60 s aws bound"; fi
+  assert_eq "$RC" 143 "exit 143"
+}
+
+case_t_certbot_never_sees_aws_credentials_or_the_token() {
+  reset
+  issue ca1 int1 a abc1 "-1 day" "+60 days"
+  use_fixture a
+  RENV[AWS_ACCESS_KEY_ID]=fake-access-key
+  RENV[AWS_SECRET_ACCESS_KEY]=fake-secret-key
+  RENV[AWS_SESSION_TOKEN]=fake-session-token
+  RENV[AWS_REGION]=eu-west-1
+  RENV[AWS_PROFILE]=fake-profile
+  run_renewer
+  assert_eq "$RC" 0 "exit 0"
+  assert_eq "$(grep -c '^certbot ' /tmp/env.log)" 2 "certbot ran twice (register, certonly)"
+  assert_eq "$(grep '^certbot ' /tmp/env.log | grep -c ' AWS_')" 0 "no AWS_ variable in certbot's environment"
+  assert_eq "$(grep '^aws ' /tmp/env.log | grep -vc 'AWS_ACCESS_KEY_ID.*AWS_SECRET_ACCESS_KEY.*AWS_SESSION_TOKEN\|AWS_ACCESS_KEY_ID.*AWS_PROFILE')" 0 "(control) aws still gets its credentials"
+  assert_eq "$(grep -c 'CERTIFICATES_DNS_API_TOKEN' /tmp/env.log)" 0 "the DNS token is in no child's environment, certbot's or aws's"
+  assert_ne "$(wc -l < /tmp/env.log | tr -d ' ')" 0 "(control) the environment log has entries"
+}
+
+case_u_oversized_account_is_found_before_a_certificate_is_issued() {
+  reset
+  issue ca1 int1 a abc1 "-1 day" "+60 days"
+  use_fixture a
+  touch $FLAGS/account_big
+  run_renewer
+  assert_eq "$RC" 1 "exit 1"
+  assert_contains "$OUT" "ACME account is over 4096 bytes" "loud"
+  assert_contains "$OUT" "advanced tier" "says what to do"
+  assert_eq "$(grep -c '^REGISTER' /tmp/ops.log)" 1 "the account was registered first"
+  assert_eq "$(certbot_runs)" 0 "certonly was never called: no certificate issued to be thrown away"
+  assert_eq "$(puts | wc -l | tr -d ' ')" 0 "nothing written"
+  assert_not_contains "$OUT" "ACCOUNT_KEY_MARKER" "the account key is not printed"
+}
+
+case_v_modes_come_from_the_umask() {
+  reset
+  issue ca1 int1 a abc1 "-1 day" "+60 days"
+  use_fixture a
+  run_renewer
+  assert_eq "$RC" 0 "exit 0"
+  assert_eq "$(grep -c . /tmp/put_modes)" 6 "six files were given to aws (account, four parts, pointer)"
+  assert_eq "$(grep -vc '^600 ' /tmp/put_modes)" 0 "every one is 0600, also the key copied from a 0644 source"
+  assert_eq "$(grep '^CRED_MODE' /tmp/certbot.calls | cut -d' ' -f2)" 600 "credential file 0600"
+  assert_eq "$(grep '^CRED_DIR_MODE' /tmp/certbot.calls | cut -d' ' -f2)" 700 "its directory 0700"
+  assert_eq "$(grep '^WORK_DIR_MODE' /tmp/certbot.calls | cut -d' ' -f2)" 700 "the temporary directory 0700"
+}
+
+case_y_retention_keeps_a_set_with_an_unreadable_not_after() {
+  reset
+  issue ca1 int1 a abc1 "-1 day" "+20 days"
+  issue ca1 int1 b beef2 "-1 day" "+21 days"
+  issue ca1 int1 c c0de3 "-1 day" "+90 days"
+  use_fixture a; run_renewer
+  use_fixture b; run_renewer
+  local sets=$PBASE/$HOST/sets part
+  for part in cert chain privkey; do
+    mkdir -p "$sets/dead1" "$sets/dead2"
+    cp "$W/a/$part.pem" "$sets/dead1/$part"
+    cp "$W/a/$part.pem" "$sets/dead2/$part"
+  done
+  printf '%s' 'SECRETMARKER9f3a' > "$sets/dead1/not_after"
+  use_fixture c; run_renewer
+  assert_eq "$RC" 0 "exit 0"
+  assert_eq "$(set_ids)" "beef2 c0de3 dead1 " "unreadable dead1 kept, the readable old set abc1 and the incomplete dead2 (no not_after, never pointed at) deleted"
+  assert_contains "$OUT" "WARNING: $HOST: set dead1 has an unreadable not_after, kept" "warns, naming the set"
+  assert_not_contains "$OUT" "SECRETMARKER9f3a" "never the value"
+  assert_eq "$(set_parts dead1)" "cert chain not_after privkey " "kept whole"
+  assert_eq "$(pointer)" '{"set_id": "c0de3", "rollback": false}' "pointer on the newest"
 }
 
 # --- a run killed or failing between any two writes leaves the pointer on the last whole set
