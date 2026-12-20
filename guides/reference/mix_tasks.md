@@ -20,6 +20,7 @@ Complete catalog of all 68 Mix tasks. Run `mix help <task>` for the full moduled
 | `mix deploy_ex.export_priv` | Render templates into `./deploys/` for user customisation |
 | `mix deploy_ex.upgrade_priv` | Merge upstream priv changes into `./deploys/` |
 | `mix deploy_ex.install_github_action` | Install CI/CD workflows |
+| `mix deploy_ex.install_certificate_renewer` | Install the workflow that renews the shared certificates |
 | `mix deploy_ex.install_migration_script` | Generate the single `migrate.sh` overlay |
 | `mix terraform.*` | Provision / inspect / tear down AWS infra |
 | `mix ansible.*` | Build / setup / deploy / rollback / ping |
@@ -51,6 +52,12 @@ Destroy all infra and remove deploy_ex artifacts. Calls `terraform.drop`, delete
 Generate `.github/workflows/deploy-ex-release.yml` and `.github/workflows/setup-new-nodes.yml` plus helper shell scripts.
 - `-d, --pem-directory` — terraform dir holding the PEM (default `./deploys/terraform`)
 - `-p, --pem` — explicit PEM filename
+- `-f, --force` — overwrite existing files
+- `-q, --quiet`
+
+### `mix deploy_ex.install_certificate_renewer`
+Generate `.github/workflows/deploy-ex-renew-certificates.yml` and the script it runs, `.github/deploy-ex-renew-certificates-to-ssm.sh`. See [Renewing the shared certificates](../how-to/shared_certificate_renewer.md).
+- `-d, --directory` — project directory (default `.`)
 - `-f, --force` — overwrite existing files
 - `-q, --quiet`
 
