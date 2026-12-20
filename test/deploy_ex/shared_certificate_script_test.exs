@@ -63,6 +63,7 @@ defmodule DeployEx.SharedCertificateScriptTest do
     w_marker_is_on_disk_before_any_key_file
     x_a_fetch_killed_before_the_renames_leaves_the_old_key_and_a_marker
     y_restart_happens_after_all_four_renames
+    z_a_marker_that_cannot_be_written_stops_the_fetch_first
     v_up_to_date_verifies_the_installed_pair
     f_units
   )

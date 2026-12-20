@@ -40,6 +40,7 @@ setup() {
 #!/usr/bin/env bash
 # Stand-in for the aws CLI: serves parameters from files under /tmp/store.
 STORE=/tmp/store
+echo "$@" >> /tmp/aws.log
 if [ -e /tmp/flags/aws_down ]; then
   echo "Could not connect to the endpoint URL" >&2
   exit 255
@@ -726,6 +727,24 @@ case_y_restart_happens_after_all_four_renames() {
   assert_eq "$(cat /tmp/systemctl.log)" \
     "try-restart app key=$(sha256sum < "$W/b/privkey.pem") fullchain=$(cat "$W/b/cert.pem" "$W/b/chain.pem" | sha256sum) cert=$(sha256sum < "$W/b/cert.pem")" \
     "at the moment of the restart all of the new key, certificate and fullchain are in place"
+}
+
+case_z_a_marker_that_cannot_be_written_stops_the_fetch_first() {
+  reset
+  issue ca1 int1 a 0abc1 "-1 day" "+60 days"
+  issue ca1 int1 b beef2 "-1 day" "+90 days"
+  install_old a
+  publish b
+  mkdir "$LIVE/.deploy_ex_shared_certificate.tmp"
+  : > /tmp/aws.log
+  : > /tmp/mv.log
+  run_fetch
+  assert_eq "$RC" 1 "exit 1"
+  assert_contains "$OUT" "ERROR: shared certificate not fetched: could not write the marker" "the error line names the marker"
+  assert_eq "$(snapshot)" "$BEFORE" "old files kept"
+  assert_eq "$(wc -c < /tmp/aws.log | tr -d ' ')" 0 "no SSM read happened"
+  assert_not_contains "$(cat /tmp/mv.log)" "cert.pem" "no key file was renamed"
+  assert_eq "$(installed_serial)" abc1 "the old certificate is still the installed one"
 }
 
 case_f_units() {

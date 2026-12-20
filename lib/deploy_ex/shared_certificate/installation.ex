@@ -50,9 +50,37 @@ defmodule DeployEx.SharedCertificate.Installation do
   end
 
   # A staging directory is left behind when the VM dies mid-install; it can
-  # hold a key.
+  # hold a key, so its files are overwritten before the directory is removed.
   defp remove_dead_staging_directories(dir) do
-    dir |> Path.join(".stage-*") |> Path.wildcard(match_dot: true) |> Enum.each(&File.rm_rf/1)
+    dir
+    |> Path.join(".stage-*")
+    |> Path.wildcard(match_dot: true)
+    |> Enum.each(fn stage_dir ->
+      overwrite_regular_files(stage_dir)
+      File.rm_rf(stage_dir)
+    end)
+  end
+
+  defp overwrite_regular_files(stage_dir) do
+    with {:ok, %File.Stat{type: :directory}} <- File.lstat(stage_dir),
+         {:ok, names} <- File.ls(stage_dir) do
+      Enum.each(names, &overwrite_entry(Path.join(stage_dir, &1)))
+    end
+  end
+
+  defp overwrite_entry(path) do
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :directory}} -> overwrite_regular_files(path)
+      {:ok, %File.Stat{type: :regular, size: size}} -> overwrite_with_zeros(path, size)
+      _ -> :ok
+    end
+  end
+
+  defp overwrite_with_zeros(path, size) do
+    with {:ok, file} <- File.open(path, [:read, :write, :binary]) do
+      IO.binwrite(file, :binary.copy(<<0>>, size))
+      File.close(file)
+    end
   end
 
   defp make_staging_directory(dir) do

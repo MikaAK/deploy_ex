@@ -378,6 +378,15 @@ After a fetch that installs a NEW set (a different serial than the installed one
 
 Run a production setup play for this role one node at a time (`serial: 1`, or a small batch behind the load balancer): the first install on a node restarts its app once, like every later new set, and a play over all nodes at once would restart them together.
 
+A host gets its marker at the START of its first shared fetch, even a fetch that then fails (the marker is written before anything is read or renamed, and the fetch stops loudly when it cannot write it). From then on that host's key is stripped from every image, even while certbot still serves it; the restore puts the files back on the node, so the node itself keeps renewing. To take the role off a host, remove `live/<host>/.deploy_ex_shared_certificate` and `<state>/<host>.version`, otherwise the host is stripped from every later image.
+
+Limits:
+- `shred -u` covers the live key copy and stale work or staging directories; earlier keys replaced by `mv -f`, and the fetch's own work files, sit in freed blocks, and a snapshot copies free blocks. Not measured on a real filesystem.
+- The two renames (`fullchain.pem`, `privkey.pem`) leave a window of about a millisecond in which an application that re-reads both files and is not restarted can see a new chain with the old key; the restart after a new set closes it for the units in `shared_certificate_restart_units`.
+- The first install on a node restarts its app, and so does every later new set: use `serial: 1` for the setup play. The nodes of one app restart within the timer's one-hour random delay, uncoordinated.
+- The Elixir fetch task overwrites a dead `.stage-*` directory's files before removing it; the node script does the same for `.fetch.*`.
+- The node script reads `not_after` only as a completeness check and takes the end date from the certificate.
+
 Set the `aws-instance` module's `fetch_shared_certificate = true` to run the fetch script once in the first-boot script, before the swap and before the certificate wait.
 
 ### IAM

@@ -71,8 +71,8 @@ defmodule DeployEx.SharedCertificateRoleTest do
     end
 
     test "writes the marker before it reads anything or writes any key file", %{script: script} do
-      assert position(script, "\nwrite_marker\n") < position(script, ~s|ssm_get "${SET_ROOT}/current"|)
-      assert length(Regex.scan(~r/^write_marker$/m, script)) === 1
+      assert position(script, "\nwrite_marker || fail ") < position(script, ~s|ssm_get "${SET_ROOT}/current"|)
+      assert length(Regex.scan(~r/^write_marker \|\| fail/m, script)) === 1
     end
 
     test "parses every certificate block with a bounded openssl", %{script: script} do

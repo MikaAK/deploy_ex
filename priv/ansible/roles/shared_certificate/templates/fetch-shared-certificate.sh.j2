@@ -151,7 +151,7 @@ exec 9> "${STATE_DIR}/${HOST}.lock"
 flock -w 120 9 || fail "another fetch holds the lock"
 # On disk before any key file, at the first install and at every later one: a
 # killed fetch can leave a marker without a new key, never a key without a marker.
-write_marker
+write_marker || fail "could not write the marker ${MARKER_FILE}"
 remove_stale_work_directories
 
 # 1. The pointer, with its SSM Version.

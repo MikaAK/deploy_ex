@@ -195,6 +195,21 @@ defmodule DeployEx.SharedCertificateTest do
       assert dir |> File.ls!() |> Enum.sort() === ~w(cert.pem chain.pem fullchain.pem privkey.pem)
     end
 
+    test "overwrites the key bytes of a dead staging directory before removing it", %{store: store, opts: opts, dir: dir, base: base} do
+      outside = Path.join(Path.dirname(dir), "outside-#{System.unique_integer([:positive])}")
+      stale = Path.join(dir, ".stage-dead")
+      File.mkdir_p!(stale)
+      File.write!(Path.join(stale, "privkey.pem"), "SECRETMARKER9f3a key bytes")
+      :ok = File.ln(Path.join(stale, "privkey.pem"), outside)
+      publish(store, base)
+
+      assert {:ok, _} = SharedCertificate.fetch(@host, dir, opts)
+
+      refute File.exists?(stale)
+      assert File.read!(outside) === :binary.copy(<<0>>, byte_size("SECRETMARKER9f3a key bytes"))
+      File.rm(outside)
+    end
+
     test "reads the pointer before any part, and only that set's parts", %{store: store, opts: opts, dir: dir, base: base} do
       decoy = CertFactory.build()
       put_set(store, decoy)
