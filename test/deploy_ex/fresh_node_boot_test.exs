@@ -78,7 +78,7 @@ defmodule DeployEx.FreshNodeBootTest do
 
       renew = read_role_file("letsencrypt/templates/renew-certificates.sh.j2")
 
-      assert length(Regex.scan(~r/certbot renew --non-interactive "\$@"/, renew)) === 2
+      assert length(Regex.scan(~r/certbot renew --non-interactive "\$@"/, renew)) === 3
     end
 
     test "the renewal timer is not persistent" do
