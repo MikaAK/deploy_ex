@@ -134,6 +134,19 @@ defmodule Mix.Tasks.DeployEx.CertificatesRunTest do
       assert_raise Mix.Error, ~r/second rollback/, fn -> Rollback.run(["--host", @host]) end
     end
 
+    test "prints one line per ignored incomplete set, ids and part names only", %{store: store, older: older} do
+      incomplete = CertFactory.build(validity_days: {-10, 40})
+      FakeSsm.put(store, "#{@prefix}/#{@host}/sets/#{incomplete.set_id}/cert", incomplete.cert_pem)
+      FakeSsm.put(store, "#{@prefix}/#{@host}/sets/#{incomplete.set_id}/not_after", "SECRETMARKER9f3a")
+
+      Rollback.run(["--host", @host])
+
+      assert [ignored_line, moved_line] = shell_lines()
+      assert ignored_line === "#{@host}: ignored incomplete set #{incomplete.set_id} (missing: chain, privkey)"
+      refute ignored_line =~ "SECRETMARKER9f3a"
+      assert moved_line =~ "back to #{older.set_id} (rollback)"
+    end
+
     test "--force allows the second run", %{newer: newer} do
       Rollback.run(["--host", @host])
       shell_lines()

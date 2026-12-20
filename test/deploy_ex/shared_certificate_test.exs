@@ -482,15 +482,41 @@ defmodule DeployEx.SharedCertificateTest do
       refute {:put_parameter, pointer_path()} in FakeSsm.calls(store)
     end
 
-    test "refuses over a candidate with no not_after at all, even when another candidate is fine", %{store: store, opts: opts, older: older} do
-      middle = CertFactory.build(validity_days: {-10, 40})
-      put_set(store, middle, %{"not_after" => :missing})
+    test "ignores incomplete sets (a killed renewer run), picks the complete older one, and writes only the pointer", %{store: store, opts: opts, older: older} do
+      no_date = CertFactory.build(validity_days: {-10, 40})
+      no_key = CertFactory.build(validity_days: {-5, 50})
+      put_set(store, no_date, %{"not_after" => :missing})
+      put_set(store, no_key, %{"privkey" => :missing})
 
-      assert {:error, %ErrorMessage{details: %{check: :unreadable_not_after, set_id: set_id}}} =
+      assert {:ok, %{set_id: set_id, ignored: ignored}} = SharedCertificate.rollback(@host, opts)
+
+      assert set_id === older.set_id
+      assert Enum.sort_by(ignored, & &1.set_id) === Enum.sort_by([
+               %{set_id: no_date.set_id, missing: ["not_after"]},
+               %{set_id: no_key.set_id, missing: ["privkey"]}
+             ], & &1.set_id)
+
+      assert Enum.filter(FakeSsm.calls(store), &match?({:put_parameter, _}, &1)) === [{:put_parameter, pointer_path()}]
+    end
+
+    test "with only incomplete candidates there is no previous set", %{store: store, opts: opts, older: older} do
+      for part <- ~w(privkey), do: FakeSsm.delete(store, set_path(older.set_id, part))
+
+      assert {:error, %ErrorMessage{code: :not_found, message: message}} = SharedCertificate.rollback(@host, opts)
+      assert message =~ "no previous set"
+      refute {:put_parameter, pointer_path()} in FakeSsm.calls(store)
+    end
+
+    test "a COMPLETE candidate with an unreadable not_after still refuses, even beside an ignorable incomplete set", %{store: store, opts: opts, older: older} do
+      incomplete = CertFactory.build(validity_days: {-10, 40})
+      put_set(store, incomplete, %{"not_after" => :missing})
+      FakeSsm.put(store, set_path(older.set_id, "not_after"), "SECRETMARKER9f3a")
+
+      assert {:error, %ErrorMessage{details: %{check: :unreadable_not_after, set_id: set_id}} = error} =
                SharedCertificate.rollback(@host, opts)
 
-      assert set_id === middle.set_id
-      assert set_id !== older.set_id
+      assert set_id === older.set_id
+      refute inspect(error) =~ "SECRETMARKER9f3a"
       refute {:put_parameter, pointer_path()} in FakeSsm.calls(store)
     end
 

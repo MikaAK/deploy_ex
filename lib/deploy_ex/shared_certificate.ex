@@ -57,10 +57,10 @@ defmodule DeployEx.SharedCertificate do
 
     with {:ok, current} <- read_pointer(host, opts),
          :ok <- check_not_already_rolled_back(current, opts),
-         {:ok, previous_set_id} <- find_previous_set_id(host, current.set_id, opts),
+         {:ok, previous_set_id, ignored} <- find_previous_set_id(host, current.set_id, opts),
          :ok <- check_previous_set_usable(host, previous_set_id, opts),
          :ok <- write_rollback_pointer(host, previous_set_id, opts) do
-      {:ok, %{host: host, set_id: previous_set_id, previous_set_id: current.set_id}}
+      {:ok, %{host: host, set_id: previous_set_id, previous_set_id: current.set_id, ignored: ignored}}
     end
   end
 
@@ -148,11 +148,30 @@ defmodule DeployEx.SharedCertificate do
 
   defp find_previous_set_id(host, current_set_id, opts) do
     with {:ok, parameters} <- list_parameters("#{host_path(host, opts)}/sets", opts, recursive: true) do
-      parameters
-      |> Enum.group_by(&set_id_of/1)
-      |> Map.delete(current_set_id)
-      |> pick_latest_set_id(host)
+      {complete, incomplete} =
+        parameters
+        |> Enum.group_by(&set_id_of/1)
+        |> Map.delete(current_set_id)
+        |> Enum.split_with(fn {_set_id, set_parameters} -> missing_parts(set_parameters) === [] end)
+
+      with {:ok, set_id} <- pick_latest_set_id(Map.new(complete), host) do
+        {:ok, set_id, describe_incomplete_sets(incomplete)}
+      end
     end
+  end
+
+  # A set missing any part can never be installed by a node, so ranking it could not pick
+  # anything usable; it is the leftover of a killed renewer run.
+  defp missing_parts(set_parameters) do
+    present = Enum.map(set_parameters, &Path.basename(&1.name))
+
+    Enum.reject(@parts, &(&1 in present))
+  end
+
+  defp describe_incomplete_sets(incomplete) do
+    incomplete
+    |> Enum.map(fn {set_id, set_parameters} -> %{set_id: set_id, missing: missing_parts(set_parameters)} end)
+    |> Enum.sort_by(& &1.set_id)
   end
 
   defp set_id_of(%{name: name}), do: name |> Path.dirname() |> Path.basename()
@@ -161,32 +180,31 @@ defmodule DeployEx.SharedCertificate do
     {:error, ErrorMessage.not_found("no previous set for #{host}", %{host: host})}
   end
 
-  defp pick_latest_set_id(sets, host) do
-    with {:ok, dated_sets} <- rank_candidates(sets, host) do
+  defp pick_latest_set_id(sets, _host) do
+    with {:ok, dated_sets} <- rank_candidates(sets) do
       {set_id, _unix} = Enum.max_by(dated_sets, fn {_set_id, unix} -> unix end)
 
       {:ok, set_id}
     end
   end
 
-  # A set whose not_after cannot be read is never ranked: refusing keeps it from
+  # A complete set whose not_after cannot be read is never ranked: refusing keeps it from
   # deciding a rollback by its absence.
-  defp rank_candidates(sets, host) do
+  defp rank_candidates(sets) do
     sets
     |> Enum.sort_by(fn {set_id, _parameters} -> set_id end)
     |> Enum.reduce_while({:ok, []}, fn {set_id, parameters}, {:ok, dated} ->
-      case candidate_not_after(parameters, set_id, host) do
+      case candidate_not_after(parameters, set_id) do
         {:ok, not_after} -> {:cont, {:ok, [{set_id, DateTime.to_unix(not_after)} | dated]}}
         {:error, _error} = error -> {:halt, error}
       end
     end)
   end
 
-  defp candidate_not_after(parameters, set_id, host) do
-    case Enum.find(parameters, &(Path.basename(&1.name) === "not_after")) do
-      %{name: name, value: value} -> parse_not_after(value, name, set_id)
-      nil -> {:error, unreadable_not_after_error(set_id, "#{host} sets/#{set_id}/not_after")}
-    end
+  defp candidate_not_after(parameters, set_id) do
+    %{name: name, value: value} = Enum.find(parameters, &(Path.basename(&1.name) === "not_after"))
+
+    parse_not_after(value, name, set_id)
   end
 
   defp check_previous_set_usable(host, set_id, opts) do

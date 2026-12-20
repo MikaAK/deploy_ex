@@ -8,6 +8,10 @@ defmodule Mix.Tasks.DeployEx.Certificates.Rollback do
   installed one only when the pointer carries that marker. Refuses when the
   previous set is missing, incomplete or expired, and writes nothing then.
 
+  A set that lacks any of its four parts is the leftover of a killed renewer run and
+  can never be installed by a node: it is ignored, with one line naming its id and the
+  missing parts. A complete set whose `not_after` cannot be read still refuses.
+
   This is the only task that writes to SSM; it needs `ssm:PutParameter` on the
   pointer.
 
@@ -33,12 +37,18 @@ defmodule Mix.Tasks.DeployEx.Certificates.Rollback do
 
       case DeployEx.SharedCertificate.rollback(host, force: force?) do
         {:ok, result} ->
+          Enum.each(result.ignored, &print_ignored_set(host, &1))
+
           Mix.shell().info("#{host}: current moved from #{result.previous_set_id} back to #{result.set_id} (rollback)")
 
         {:error, error} ->
           Mix.raise(error.message)
       end
     end
+  end
+
+  defp print_ignored_set(host, %{set_id: set_id, missing: missing}) do
+    Mix.shell().info("#{host}: ignored incomplete set #{set_id} (missing: #{Enum.join(missing, ", ")})")
   end
 
   @doc false
