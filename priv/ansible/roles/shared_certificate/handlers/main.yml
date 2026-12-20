@@ -1,0 +1,5 @@
+---
+- name: reload systemd for shared certificate
+  become: true
+  systemd:
+    daemon_reload: true

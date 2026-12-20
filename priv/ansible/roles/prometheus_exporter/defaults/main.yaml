@@ -1,0 +1,3 @@
+# Directory the node exporter's textfile collector reads. The shared_certificate
+# role writes its expiry metric here (shared_certificate_textfile_dir).
+prometheus_exporter_textfile_dir: /var/lib/prometheus/node-exporter

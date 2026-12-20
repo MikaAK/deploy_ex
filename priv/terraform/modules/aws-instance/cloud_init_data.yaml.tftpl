@@ -100,7 +100,18 @@ write_files:
         cat /srv/current_release.txt >> /srv/release_history.txt || touch /srv/release_history.txt
       fi
       echo "$${LATEST_RELEASE##*/}" > /srv/current_release.txt
-
+%{ if fetch_shared_certificate }
+      # Fetch the shared certificate once, before the swap and before the
+      # certificate wait further down, so that wait finds a valid file at its
+      # first look. The script prints and logs its own "ERROR: shared certificate
+      # not fetched" line on failure; the app starts either way, with whatever
+      # certificate is on disk.
+      if [ -x /usr/local/bin/fetch-shared-certificate.sh ]; then
+        timeout 300 /usr/local/bin/fetch-shared-certificate.sh || true
+      else
+        echo "ERROR: shared certificate not fetched: /usr/local/bin/fetch-shared-certificate.sh is not installed"
+      fi
+%{ endif }
       # Extract release
       echo "Extracting release..."
       tar -xzf /srv/$${LATEST_RELEASE##*/} -C /srv/unpack-directory

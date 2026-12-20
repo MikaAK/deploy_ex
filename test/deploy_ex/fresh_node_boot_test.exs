@@ -42,11 +42,12 @@ defmodule DeployEx.FreshNodeBootTest do
 
       assert is_integer(disable) and is_integer(create) and is_integer(enable)
       assert disable < create
-      assert create + 1 === enable
+      assert create + 2 === enable
+      assert Enum.at(tasks, create + 1)["include_tasks"] === "restore_certificates.yaml"
     end
 
     test "enables the service again in always:" do
-      assert [task] = save_ami_block()["always"]
+      assert [_restore_certificates, task] = save_ami_block()["always"]
 
       assert task["systemd"] === %{"name" => "{{ app_name }}", "enabled" => true}
       assert task["when"] =~ "app_unit_check.rc"
@@ -135,7 +136,10 @@ defmodule DeployEx.FreshNodeBootTest do
     end
 
     test "the certificate wait sits inside the wait_for_certificate conditional" do
-      template = read_module_file("cloud_init_data.yaml.tftpl")
+      template =
+        "cloud_init_data.yaml.tftpl"
+        |> read_module_file()
+        |> String.replace(~r/%\{ if fetch_shared_certificate \}.*?%\{ endif \}/s, "")
 
       assert [_, wait_block, _] =
                String.split(template, ~r/%\{ (?:if wait_for_certificate|endif) \}/)
