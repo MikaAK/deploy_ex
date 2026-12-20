@@ -380,7 +380,7 @@ Set the `aws-instance` module's `fetch_shared_certificate = true` to run the fet
 
 ### IAM
 
-- **Nodes** run `aws ssm get-parameter --with-decryption` only. Grant them `ssm:GetParameter` on `<prefix>/*` (the default prefix `/deploy_ex/certificates/<env>` is NOT inside a `/deploy_ex/<env>/*` grant, so add it), and `kms:Decrypt` on the key that encrypts the SecureString, through SSM (`kms:ViaService = ssm.<region>.amazonaws.com`). Whether `kms:Decrypt` is needed for the default `alias/aws/ssm` key was not confirmed from AWS documentation, which says reading a SecureString needs it.
+- **Nodes** run `aws ssm get-parameter --with-decryption` only. Grant them `ssm:GetParameter` on `<prefix>/*` (the default prefix `/deploy_ex/certificates/<env>` is NOT inside a `/deploy_ex/<env>/*` grant, so add it), and `kms:Decrypt` on the key that encrypts the SecureString, through SSM only (a `kms:ViaService` condition naming the regional SSM service). Whether `kms:Decrypt` is needed for the default `alias/aws/ssm` key was not confirmed from AWS documentation, which says reading a SecureString needs it.
 - **Give nodes read only on the certificate prefix.** "A node only reads" is a property of the script, not of the permissions: an instance role that can write the prefix could replace the pointer and every set. Do not choose a prefix inside a tree whose `ssm:PutParameter` is granted to nodes.
 - `mix deploy_ex.certificates.status` and `.fetch` (an operator's machine) also call `ssm:GetParametersByPath`; `mix deploy_ex.certificates.rollback` additionally needs `ssm:PutParameter` on `<prefix>/<host>/current`. The nodes never call either.
 
