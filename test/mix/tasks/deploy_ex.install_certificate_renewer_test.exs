@@ -7,6 +7,7 @@ defmodule Mix.Tasks.DeployEx.InstallCertificateRenewerTest do
 
   @workflow ".github/workflows/deploy-ex-renew-certificates.yml"
   @script ".github/deploy-ex-renew-certificates-to-ssm.sh"
+  @requirements ".github/deploy-ex-renew-certificates-requirements.txt"
 
   setup do
     Mix.shell(Mix.Shell.Process)
@@ -32,6 +33,20 @@ defmodule Mix.Tasks.DeployEx.InstallCertificateRenewerTest do
 
       assert File.read!(Path.join(dir, @script)) ===
                File.read!(DeployExHelpers.priv_folder("certificates/renew-certificates-to-ssm.sh"))
+    end
+
+    test "writes the requirements file the project owns, pinned, and never overwrites it", %{dir: dir} do
+      path = Path.join(dir, @requirements)
+      content = File.read!(path)
+
+      assert content =~ ~r/^certbot==\d+\.\d+\.\d+$/m
+      assert content =~ ~r/^certbot-dns-cloudflare==\d+\.\d+\.\d+$/m
+      assert content =~ "--require-hashes"
+
+      File.write!(path, "certbot==9.9.9 --hash=sha256:placeholder\n")
+      InstallCertificateRenewer.run(["--directory", dir, "--force", "--quiet"])
+
+      assert File.read!(path) === "certbot==9.9.9 --hash=sha256:placeholder\n"
     end
 
     test "the script is executable", %{dir: dir} do
@@ -96,8 +111,35 @@ defmodule Mix.Tasks.DeployEx.InstallCertificateRenewerTest do
       refute inspect(yaml["jobs"]["renew"]["env"]) =~ "TOKEN"
     end
 
-    test "certbot and its Cloudflare plugin are installed at pinned versions", %{text: text} do
-      assert text =~ ~r/pip install certbot==\d+\.\d+\.\d+ certbot-dns-cloudflare==\d+\.\d+\.\d+/
+    test "certbot is installed from the project's requirements file, with a time limit", %{yaml: yaml} do
+      step = find_step(yaml, "Install certbot")
+
+      assert step["run"] === "pip install -r #{@requirements}"
+      assert step["timeout-minutes"] in 1..15
+    end
+
+    test "nothing unhashed runs with AWS credentials in reach: installing comes before the credentials step", %{yaml: yaml} do
+      names = yaml |> get_in(["jobs", "renew", "steps"]) |> Enum.map(&(&1["name"] || &1["uses"]))
+
+      assert index_of(names, "Install certbot") < index_of(names, "Configure AWS credentials (OIDC)")
+      assert index_of(names, "Configure AWS credentials (OIDC)") < index_of(names, "Renew certificates")
+    end
+
+    test "checkout does not leave the token in .git/config", %{yaml: yaml} do
+      [checkout] = Enum.filter(get_in(yaml, ["jobs", "renew", "steps"]), &String.starts_with?(&1["uses"] || "", "actions/checkout@"))
+
+      assert checkout["with"]["persist-credentials"] === false
+    end
+
+    test "only the schedule and a manual run start it, never a pull request", %{yaml: yaml} do
+      assert yaml["on"] |> Map.keys() |> Enum.sort() === ["schedule", "workflow_dispatch"]
+    end
+
+    test "no expression is expanded inside a run line", %{yaml: yaml} do
+      runs = yaml |> get_in(["jobs", "renew", "steps"]) |> Enum.map(& &1["run"]) |> Enum.reject(&is_nil/1)
+
+      assert length(runs) === 2
+      refute Enum.any?(runs, &String.contains?(&1, "${{"))
     end
 
     test "the ACME e-mail is a repository variable with no default", %{text: text} do
@@ -110,4 +152,8 @@ defmodule Mix.Tasks.DeployEx.InstallCertificateRenewerTest do
       assert {"", 0} = System.cmd("actionlint", [Path.join(dir, @workflow)], stderr_to_stdout: true)
     end
   end
+
+  defp find_step(yaml, name), do: yaml |> get_in(["jobs", "renew", "steps"]) |> Enum.find(&(&1["name"] === name))
+
+  defp index_of(names, name), do: Enum.find_index(names, &(&1 === name))
 end

@@ -1,0 +1,12 @@
+# Requirements of the certificate renewer. This file is YOURS: deploy_ex writes it once and never
+# overwrites it.
+#
+# The two lines below pin certbot and its DNS plugin, not what they depend on. pip runs the code of
+# every dependency on a runner that holds the DNS token, so pinning by hash is the recommended form:
+#   1. keep the two lines in a requirements.in file;
+#   2. run `pip-compile --generate-hashes requirements.in` (pip-tools) and commit the result here;
+#   3. pip then installs only files whose hash is listed, and refuses anything else. Add
+#      `--require-hashes` to the workflow's install line to make that a hard rule for every line.
+# The hashes come from pip-compile, never from this file's author: do not write them by hand.
+certbot==3.0.1
+certbot-dns-cloudflare==3.0.1
