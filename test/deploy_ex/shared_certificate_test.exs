@@ -1,0 +1,321 @@
+defmodule DeployEx.SharedCertificateTest do
+  use ExUnit.Case, async: true
+
+  alias DeployEx.SharedCertificate
+  alias DeployEx.Test.CertFactory
+  alias DeployEx.Test.FakeSsm
+
+  @host "app.example.test"
+  @prefix "/example/certificates/test"
+
+  setup do
+    tmp_dir = Path.join(System.tmp_dir!(), "deploy-ex-sc-#{Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)}")
+    File.mkdir_p!(tmp_dir)
+    on_exit(fn -> File.rm_rf(tmp_dir) end)
+
+    {:ok, store} = FakeSsm.start_store()
+    base = CertFactory.build()
+
+    opts = [
+      client: FakeSsm,
+      client_opts: [store: store, region: "eu-west-1"],
+      prefix: @prefix,
+      trusted_cacerts: [base.root_der],
+      now: DateTime.utc_now(),
+      alert_days: 21
+    ]
+
+    %{store: store, opts: opts, dir: Path.join(tmp_dir, "live"), base: base}
+  end
+
+  defp set_path(set_id, part), do: "#{@prefix}/#{@host}/sets/#{set_id}/#{part}"
+  defp pointer_path, do: "#{@prefix}/#{@host}/current"
+
+  defp put_set(store, set, overrides \\ %{}) do
+    parts =
+      Map.merge(
+        %{
+          "cert" => set.cert_pem,
+          "chain" => set.chain_pem,
+          "privkey" => set.privkey_pem,
+          "not_after" => DateTime.to_iso8601(set.not_after)
+        },
+        overrides
+      )
+
+    for {part, value} <- parts, value !== :missing do
+      FakeSsm.put(store, set_path(set.set_id, part), value)
+    end
+  end
+
+  defp put_pointer(store, set_id, rollback \\ false) do
+    FakeSsm.put(store, pointer_path(), Jason.encode!(%{"set_id" => set_id, "rollback" => rollback}))
+  end
+
+  defp publish(store, set, rollback \\ false) do
+    put_set(store, set)
+    put_pointer(store, set.set_id, rollback)
+  end
+
+  defp installed_snapshot(dir) do
+    Map.new(~w(cert.pem chain.pem fullchain.pem privkey.pem), &{&1, File.read!(Path.join(dir, &1))})
+  end
+
+  defp install_old(dir, store, opts, set) do
+    publish(store, set)
+    assert {:ok, _} = SharedCertificate.fetch(@host, dir, opts)
+    installed_snapshot(dir)
+  end
+
+  defp mode(path), do: Bitwise.band(File.stat!(path).mode, 0o777)
+
+  describe "status/2" do
+    test "reports the set id, notAfter and whole days left", %{store: store, opts: opts, base: base} do
+      publish(store, base)
+
+      assert {:ok, status} = SharedCertificate.status(@host, opts)
+      assert status.host === @host
+      assert status.set_id === base.set_id
+      assert status.not_after === base.not_after
+      assert status.days_left === DateTime.diff(base.not_after, opts[:now], :day)
+    end
+
+    test "a missing pointer is an error, never zero days", %{opts: opts} do
+      assert {:error, %ErrorMessage{code: :not_found}} = SharedCertificate.status(@host, opts)
+    end
+
+    test "a missing not_after part is an error, never zero days", %{store: store, opts: opts, base: base} do
+      put_set(store, base, %{"not_after" => :missing})
+      put_pointer(store, base.set_id)
+
+      assert {:error, %ErrorMessage{code: :not_found}} = SharedCertificate.status(@host, opts)
+    end
+
+    test "reads the pointer first, then only that set's not_after", %{store: store, opts: opts, base: base} do
+      publish(store, base)
+      {:ok, _} = SharedCertificate.status(@host, opts)
+
+      assert FakeSsm.calls(store) === [
+               {:get_parameter, pointer_path()},
+               {:get_parameter, set_path(base.set_id, "not_after")}
+             ]
+    end
+  end
+
+  describe "fetch/3 installs a verified set" do
+    test "writes the four files with their modes, fullchain = cert + chain", %{store: store, opts: opts, dir: dir, base: base} do
+      publish(store, base)
+
+      assert {:ok, %{set_id: set_id}} = SharedCertificate.fetch(@host, dir, opts)
+      assert set_id === base.set_id
+
+      assert File.read!(Path.join(dir, "cert.pem")) === base.cert_pem
+      assert File.read!(Path.join(dir, "chain.pem")) === base.chain_pem
+      assert File.read!(Path.join(dir, "fullchain.pem")) === base.cert_pem <> base.chain_pem
+      assert File.read!(Path.join(dir, "privkey.pem")) === base.privkey_pem
+
+      for file <- ~w(cert.pem chain.pem fullchain.pem), do: assert(mode(Path.join(dir, file)) === 0o644)
+      assert mode(Path.join(dir, "privkey.pem")) === 0o600
+    end
+
+    test "leaves no temporary files behind", %{store: store, opts: opts, dir: dir, base: base} do
+      publish(store, base)
+      assert {:ok, _} = SharedCertificate.fetch(@host, dir, opts)
+
+      assert dir |> File.ls!() |> Enum.sort() === ~w(cert.pem chain.pem fullchain.pem privkey.pem)
+    end
+
+    test "replaces files by rename, so every file is a new inode", %{store: store, opts: opts, dir: dir, base: base} do
+      install_old(dir, store, opts, base)
+      inodes = Map.new(~w(cert.pem chain.pem fullchain.pem privkey.pem), &{&1, File.stat!(Path.join(dir, &1)).inode})
+
+      newer = CertFactory.build(validity_days: {-1, 60})
+      publish(store, newer)
+      opts = Keyword.update!(opts, :trusted_cacerts, &[newer.root_der | &1])
+      assert {:ok, _} = SharedCertificate.fetch(@host, dir, opts)
+
+      for {file, inode} <- inodes do
+        refute File.stat!(Path.join(dir, file)).inode === inode
+      end
+    end
+
+    test "reads the pointer before any part, and only that set's parts", %{store: store, opts: opts, dir: dir, base: base} do
+      decoy = CertFactory.build()
+      put_set(store, decoy)
+      publish(store, base)
+
+      assert {:ok, %{set_id: set_id}} = SharedCertificate.fetch(@host, dir, opts)
+      assert set_id === base.set_id
+
+      assert [{:get_parameter, pointer}, {:get_parameters_by_path, set_path}] = FakeSsm.calls(store)
+      assert pointer === pointer_path()
+      assert set_path === "#{@prefix}/#{@host}/sets/#{base.set_id}"
+    end
+
+    test "without a pointer no part is read and nothing is written", %{store: store, opts: opts, dir: dir, base: base} do
+      put_set(store, base)
+
+      assert {:error, %ErrorMessage{code: :not_found}} = SharedCertificate.fetch(@host, dir, opts)
+      assert FakeSsm.calls(store) === [{:get_parameter, pointer_path()}]
+      refute File.exists?(dir)
+    end
+
+    test "a pointer that is not the expected JSON is refused", %{store: store, opts: opts, dir: dir} do
+      FakeSsm.put(store, pointer_path(), "abc123")
+
+      assert {:error, %ErrorMessage{message: message}} = SharedCertificate.fetch(@host, dir, opts)
+      assert message =~ "pointer"
+    end
+  end
+
+  describe "fetch/3 keeps the old files on every failed check" do
+    setup %{store: store, opts: opts, dir: dir} do
+      old = CertFactory.build(validity_days: {-1, 20})
+      opts = Keyword.update!(opts, :trusted_cacerts, &[old.root_der | &1])
+      %{old: old, opts: opts, snapshot: install_old(dir, store, opts, old)}
+    end
+
+    test "a key that does not match the certificate", ctx do
+      %{store: store, opts: opts, dir: dir, snapshot: snapshot} = ctx
+      new = CertFactory.build(validity_days: {-1, 60})
+      other = CertFactory.build()
+      put_set(store, new, %{"privkey" => other.privkey_pem})
+      put_pointer(store, new.set_id)
+      opts = Keyword.update!(opts, :trusted_cacerts, &[new.root_der | &1])
+
+      assert {:error, %ErrorMessage{details: %{check: :key_mismatch}}} =
+               SharedCertificate.fetch(@host, dir, opts)
+
+      assert installed_snapshot(dir) === snapshot
+    end
+
+    test "an expired certificate", ctx do
+      %{store: store, opts: opts, dir: dir, snapshot: snapshot} = ctx
+      expired = CertFactory.build(validity_days: {-40, -2})
+      publish(store, expired)
+      opts = Keyword.update!(opts, :trusted_cacerts, &[expired.root_der | &1])
+
+      assert {:error, %ErrorMessage{details: %{check: :expired}}} =
+               SharedCertificate.fetch(@host, dir, opts)
+
+      assert installed_snapshot(dir) === snapshot
+    end
+
+    test "a chain that does not validate the certificate", ctx do
+      %{store: store, opts: opts, dir: dir, snapshot: snapshot} = ctx
+      new = CertFactory.build(validity_days: {-1, 60})
+      foreign = CertFactory.build()
+      put_set(store, new, %{"chain" => foreign.chain_pem})
+      put_pointer(store, new.set_id)
+      opts = Keyword.update!(opts, :trusted_cacerts, &[new.root_der | &1])
+
+      assert {:error, %ErrorMessage{details: %{check: :chain}}} =
+               SharedCertificate.fetch(@host, dir, opts)
+
+      assert installed_snapshot(dir) === snapshot
+    end
+
+    test "a certificate that no trusted root issued", ctx do
+      %{store: store, opts: opts, dir: dir, snapshot: snapshot} = ctx
+      untrusted = CertFactory.build(validity_days: {-1, 60})
+      publish(store, untrusted)
+
+      assert {:error, %ErrorMessage{details: %{check: :chain}}} =
+               SharedCertificate.fetch(@host, dir, opts)
+
+      assert installed_snapshot(dir) === snapshot
+    end
+
+    test "a certificate whose serial differs from the pointer's set id", ctx do
+      %{store: store, opts: opts, dir: dir, snapshot: snapshot} = ctx
+      new = CertFactory.build(validity_days: {-1, 60})
+      other = CertFactory.build()
+      put_set(store, new)
+      put_set(store, %{new | set_id: other.set_id})
+      put_pointer(store, other.set_id)
+      opts = Keyword.update!(opts, :trusted_cacerts, &[new.root_der | &1])
+
+      assert {:error, %ErrorMessage{details: %{check: :serial}}} =
+               SharedCertificate.fetch(@host, dir, opts)
+
+      assert installed_snapshot(dir) === snapshot
+    end
+
+    test "a pointer to a set with a missing part", ctx do
+      %{store: store, opts: opts, dir: dir, snapshot: snapshot} = ctx
+      new = CertFactory.build(validity_days: {-1, 60})
+      put_set(store, new, %{"chain" => :missing})
+      put_pointer(store, new.set_id)
+
+      assert {:error, %ErrorMessage{code: :not_found, message: message}} =
+               SharedCertificate.fetch(@host, dir, opts)
+
+      assert message =~ "chain"
+      assert installed_snapshot(dir) === snapshot
+    end
+
+    test "a valid set older than the installed one, without the rollback marker", ctx do
+      %{store: store, opts: opts, dir: dir, snapshot: snapshot} = ctx
+      older = CertFactory.build(validity_days: {-1, 10})
+      publish(store, older)
+      opts = Keyword.update!(opts, :trusted_cacerts, &[older.root_der | &1])
+
+      assert {:error, %ErrorMessage{details: %{check: :older_than_installed}}} =
+               SharedCertificate.fetch(@host, dir, opts)
+
+      assert installed_snapshot(dir) === snapshot
+    end
+
+    test "the same older set is installed when the pointer carries the rollback marker", ctx do
+      %{store: store, opts: opts, dir: dir} = ctx
+      older = CertFactory.build(validity_days: {-1, 10})
+      publish(store, older, true)
+      opts = Keyword.update!(opts, :trusted_cacerts, &[older.root_der | &1])
+
+      assert {:ok, %{set_id: set_id}} = SharedCertificate.fetch(@host, dir, opts)
+      assert set_id === older.set_id
+      assert File.read!(Path.join(dir, "cert.pem")) === older.cert_pem
+    end
+  end
+
+  describe "rollback/2" do
+    setup %{store: store, base: base} do
+      older = CertFactory.build(validity_days: {-30, 25})
+      newer = CertFactory.build(validity_days: {-1, 60})
+      put_set(store, older)
+      put_set(store, newer)
+      put_pointer(store, newer.set_id)
+      %{older: older, newer: newer, base: base}
+    end
+
+    test "points current at the previous set with rollback true", %{store: store, opts: opts, older: older} do
+      assert {:ok, %{set_id: set_id, previous_set_id: _}} = SharedCertificate.rollback(@host, opts)
+      assert set_id === older.set_id
+
+      assert {:ok, %{value: value}} = FakeSsm.get_parameter(pointer_path(), store: store)
+      assert Jason.decode!(value) === %{"set_id" => older.set_id, "rollback" => true}
+      assert FakeSsm.version(store, pointer_path()) === 2
+    end
+
+    test "refuses when there is no previous set, and writes nothing", %{store: store, opts: opts, older: older} do
+      for part <- ~w(cert chain privkey not_after), do: FakeSsm.delete(store, set_path(older.set_id, part))
+
+      assert {:error, %ErrorMessage{code: :not_found}} = SharedCertificate.rollback(@host, opts)
+      refute {:put_parameter, pointer_path()} in FakeSsm.calls(store)
+    end
+
+    test "refuses a previous set with a missing part", %{store: store, opts: opts, older: older} do
+      FakeSsm.delete(store, set_path(older.set_id, "privkey"))
+
+      assert {:error, %ErrorMessage{code: :not_found}} = SharedCertificate.rollback(@host, opts)
+      refute {:put_parameter, pointer_path()} in FakeSsm.calls(store)
+    end
+
+    test "refuses an expired previous set", %{store: store, opts: opts, older: older} do
+      FakeSsm.put(store, set_path(older.set_id, "not_after"), "2020-01-01T13:00:00Z")
+
+      assert {:error, %ErrorMessage{details: %{check: :expired}}} = SharedCertificate.rollback(@host, opts)
+      refute {:put_parameter, pointer_path()} in FakeSsm.calls(store)
+    end
+  end
+end

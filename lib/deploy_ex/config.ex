@@ -82,6 +82,22 @@ defmodule DeployEx.Config do
     Application.get_env(@app, :aws_names_include_env, false)
   end
 
+  @doc """
+  Map of app name to the host name whose shared certificate that app serves.
+  Empty by default: a project that sets none keeps per-node certbot.
+  """
+  def certificate_hosts, do: Application.get_env(@app, :certificate_hosts, %{})
+
+  def certificate_ssm_prefix do
+    Application.get_env(@app, :certificate_ssm_prefix) || "/deploy_ex/certificates/#{env()}"
+  end
+
+  def certificate_alert_days, do: Application.get_env(@app, :certificate_alert_days, 21)
+
+  def certificate_ssm_client do
+    Application.get_env(@app, :certificate_ssm_client, DeployEx.SharedCertificate.ExAwsSsm)
+  end
+
   def tui_enabled?, do: Application.get_env(@app, :tui_enabled, true)
 
   def llm_provider, do: Application.get_env(@app, :llm_provider)
