@@ -38,7 +38,7 @@
 | `Terraform` | CLI wrapper, arg parsing, output JSON, instance/IP extraction |
 | `TerraformState` | S3/local state reader; `get_output/get_resource_attribute` |
 | `Ansible` | Argument parsing for ansible-playbook |
-| `AnsibleRoles` | Sync `priv/ansible/roles/` into `./deploys/ansible/roles/` |
+| `AnsibleRoles` | Sync `priv/ansible/roles/` into `./deploys/ansible/roles/`, reporting each file it replaces or adds |
 | `Utils` | Shell execution wrappers + status tuple aggregation |
 | `SSH` | Erlang SSH client + `ssh -L` tunnels + port allocation |
 | `SystemdController` | Build `systemctl start/stop/restart` commands |

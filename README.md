@@ -65,7 +65,7 @@ mix deploy_ex
 TUI wizard with search, form-based inputs, and progress streams. Auto-disables in CI / non-TTY environments.
 
 ### What's underneath (when you need to know)
-Terraform for AWS provisioning (VPC, EC2, RDS, ALB, IAM, S3, DynamoDB state lock). Ansible for server config (BEAM tuning, log shipping, monitoring agents). All templates live in `priv/` and render to `./deploys/` — fully owned by you, never overwritten by deploy_ex updates.
+Terraform for AWS provisioning (VPC, EC2, RDS, ALB, IAM, S3, DynamoDB state lock). Ansible for server config (BEAM tuning, log shipping, monitoring agents). All templates live in `priv/` and render to `./deploys/` — fully owned by you. The one exception is `deploys/ansible/roles/`: deploy_ex copies its own roles over it at the start of `mix ansible.build` and the `mix deploy_ex.qa.*` tasks, and prints one line per file it replaces (`* replaced roles/...`) and per file it adds (`* new roles/...`). Put your own roles under other names.
 
 Optional services, toggle off with `--no-*` at build time: Postgres, Redis, Grafana UI, Loki, Prometheus, Mimir, Sentry.
 
