@@ -8,8 +8,9 @@ defmodule Mix.Tasks.DeployEx.Certificates.Status do
   host, set id, notAfter and the days left.
 
   Exits non-zero when any host has fewer than `certificate_alert_days` days
-  left (default 21) or when a parameter is missing. A missing parameter is
-  printed as "not set", never as "0 days".
+  left (default 21), when a parameter is missing or when a set's `not_after`
+  cannot be read. A missing parameter is printed as "not set" and an unreadable
+  date as "not_after unreadable", never as "0 days".
 
   ## Example
   ```bash
@@ -53,6 +54,10 @@ defmodule Mix.Tasks.DeployEx.Certificates.Status do
 
     "#{status.host} set #{status.set_id} notAfter #{DateTime.to_iso8601(status.not_after)} " <>
       "#{status.days_left} days left#{alert}"
+  end
+
+  defp build_line({host, {:error, %ErrorMessage{details: %{check: :unreadable_not_after, set_id: set_id}}}}, _alert_days) do
+    "#{host} not_after unreadable (set #{set_id}) ALERT"
   end
 
   defp build_line({host, {:error, error}}, _alert_days) do

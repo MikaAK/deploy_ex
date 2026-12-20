@@ -84,6 +84,29 @@ defmodule DeployEx.SharedCertificateTest do
       assert {:error, %ErrorMessage{code: :not_found}} = SharedCertificate.status(@host, opts)
     end
 
+    test "a stored not_after with a trailing newline or spaces still parses", %{store: store, opts: opts, base: base} do
+      iso = DateTime.to_iso8601(base.not_after)
+
+      for stored <- [iso <> "\n", "  " <> iso <> " \n"] do
+        put_set(store, base, %{"not_after" => stored})
+        put_pointer(store, base.set_id)
+
+        assert {:ok, status} = SharedCertificate.status(@host, opts)
+        assert status.not_after === base.not_after
+      end
+    end
+
+    test "a not_after that cannot be read is reported as unreadable, naming the set and never the value", %{store: store, opts: opts, base: base} do
+      put_set(store, base, %{"not_after" => "SECRETMARKER9f3a"})
+      put_pointer(store, base.set_id)
+
+      assert {:error, %ErrorMessage{details: %{check: :unreadable_not_after, set_id: set_id}} = error} =
+               SharedCertificate.status(@host, opts)
+
+      assert set_id === base.set_id
+      refute inspect(error) =~ "SECRETMARKER9f3a"
+    end
+
     test "a missing not_after part is an error, never zero days", %{store: store, opts: opts, base: base} do
       put_set(store, base, %{"not_after" => :missing})
       put_pointer(store, base.set_id)
@@ -435,6 +458,40 @@ defmodule DeployEx.SharedCertificateTest do
                SharedCertificate.rollback(@host, opts)
 
       assert Enum.count(FakeSsm.calls(store), &match?({:put_parameter, _}, &1)) === puts_before
+    end
+
+    test "picks the truly latest candidate although its not_after ends in a newline", %{store: store, opts: opts, older: older} do
+      middle = CertFactory.build(validity_days: {-10, 40})
+      put_set(store, middle, %{"not_after" => DateTime.to_iso8601(middle.not_after) <> "\n"})
+
+      assert {:ok, %{set_id: set_id}} = SharedCertificate.rollback(@host, opts)
+      assert set_id === middle.set_id
+      assert set_id !== older.set_id
+    end
+
+    test "refuses over a candidate whose not_after cannot be read: names the set, never the value, writes nothing", %{store: store, opts: opts, older: older} do
+      FakeSsm.put(store, set_path(older.set_id, "not_after"), "SECRETMARKER9f3a")
+
+      assert {:error, %ErrorMessage{details: %{check: :unreadable_not_after, set_id: set_id}, message: message} = error} =
+               SharedCertificate.rollback(@host, opts)
+
+      assert set_id === older.set_id
+      assert message =~ older.set_id
+      assert message =~ "fix or delete it before a rollback"
+      refute inspect(error) =~ "SECRETMARKER9f3a"
+      refute {:put_parameter, pointer_path()} in FakeSsm.calls(store)
+    end
+
+    test "refuses over a candidate with no not_after at all, even when another candidate is fine", %{store: store, opts: opts, older: older} do
+      middle = CertFactory.build(validity_days: {-10, 40})
+      put_set(store, middle, %{"not_after" => :missing})
+
+      assert {:error, %ErrorMessage{details: %{check: :unreadable_not_after, set_id: set_id}}} =
+               SharedCertificate.rollback(@host, opts)
+
+      assert set_id === middle.set_id
+      assert set_id !== older.set_id
+      refute {:put_parameter, pointer_path()} in FakeSsm.calls(store)
     end
 
     test "force: true allows a second rollback", %{store: store, opts: opts, newer: newer} do

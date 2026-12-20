@@ -86,15 +86,25 @@ defmodule DeployEx.SharedCertificate do
     name = "#{set_path(host, set_id, opts)}/not_after"
 
     with {:ok, %{value: value}} <- get_parameter(name, opts) do
-      parse_not_after(value, name)
+      parse_not_after(value, name, set_id)
     end
   end
 
-  defp parse_not_after(value, name) do
-    case DateTime.from_iso8601(value) do
-      {:ok, date_time, _offset} -> {:ok, date_time}
-      {:error, _reason} -> {:error, ErrorMessage.unprocessable_entity("invalid not_after", %{name: name})}
+  defp parse_not_after(value, name, set_id) do
+    case value |> String.trim() |> DateTime.from_iso8601() do
+      {:ok, date_time, _offset} ->
+        {:ok, date_time}
+
+      {:error, _reason} ->
+        {:error, unreadable_not_after_error(set_id, name)}
     end
+  end
+
+  defp unreadable_not_after_error(set_id, name) do
+    ErrorMessage.unprocessable_entity(
+      "set #{set_id} has an unreadable not_after; fix or delete it before a rollback",
+      %{check: :unreadable_not_after, set_id: set_id, name: name}
+    )
   end
 
   defp check_all_parts_present(values, set_id) do
@@ -151,18 +161,31 @@ defmodule DeployEx.SharedCertificate do
     {:error, ErrorMessage.not_found("no previous set for #{host}", %{host: host})}
   end
 
-  defp pick_latest_set_id(sets, _host) do
-    {set_id, _parameters} = Enum.max_by(sets, fn {_set_id, parameters} -> latest_not_after(parameters) end)
+  defp pick_latest_set_id(sets, host) do
+    with {:ok, dated_sets} <- rank_candidates(sets, host) do
+      {set_id, _unix} = Enum.max_by(dated_sets, fn {_set_id, unix} -> unix end)
 
-    {:ok, set_id}
+      {:ok, set_id}
+    end
   end
 
-  defp latest_not_after(parameters) do
-    with %{value: value} <- Enum.find(parameters, &(Path.basename(&1.name) === "not_after")),
-         {:ok, not_after} <- parse_not_after(value, "not_after") do
-      DateTime.to_unix(not_after)
-    else
-      _ -> 0
+  # A set whose not_after cannot be read is never ranked: refusing keeps it from
+  # deciding a rollback by its absence.
+  defp rank_candidates(sets, host) do
+    sets
+    |> Enum.sort_by(fn {set_id, _parameters} -> set_id end)
+    |> Enum.reduce_while({:ok, []}, fn {set_id, parameters}, {:ok, dated} ->
+      case candidate_not_after(parameters, set_id, host) do
+        {:ok, not_after} -> {:cont, {:ok, [{set_id, DateTime.to_unix(not_after)} | dated]}}
+        {:error, _error} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp candidate_not_after(parameters, set_id, host) do
+    case Enum.find(parameters, &(Path.basename(&1.name) === "not_after")) do
+      %{name: name, value: value} -> parse_not_after(value, name, set_id)
+      nil -> {:error, unreadable_not_after_error(set_id, "#{host} sets/#{set_id}/not_after")}
     end
   end
 

@@ -35,6 +35,17 @@ defmodule Mix.Tasks.DeployEx.CertificatesTest do
       assert {[_line], true} = Status.build_report([ok_status("a.example.test", 21)], 21)
     end
 
+    test "an unreadable not_after is reported as unreadable, not as a date or 0 days, and fails" do
+      error = ErrorMessage.unprocessable_entity("not_after unreadable", %{check: :unreadable_not_after, set_id: "abc123"})
+
+      assert {[line], false} = Status.build_report([{"a.example.test", {:error, error}}], 21)
+      assert line =~ "a.example.test not_after unreadable"
+      assert line =~ "abc123"
+      assert line =~ "ALERT"
+      refute line =~ "not set"
+      refute line =~ "0 days"
+    end
+
     test "a missing parameter is reported as not set, never as 0 days, and fails" do
       error = ErrorMessage.not_found("parameter /p/current not found", %{})
 
