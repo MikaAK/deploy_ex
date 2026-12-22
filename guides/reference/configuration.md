@@ -31,6 +31,10 @@ config :deploy_ex,
 | `aws_base_ami_owner` | `"136693071363"` (Debian) | AMI owner account ID |
 | `aws_security_group_id` | `nil` | Override security group (otherwise discovered by prefix) |
 | `aws_names_include_env` | `false` | Include env suffix in resource names |
+| `certificate_hosts` | `%{}` | Map of app to the host name whose shared certificate it serves; empty keeps per-node certbot (see README, "Shared Certificates") |
+| `certificate_ssm_prefix` | `"/deploy_ex/certificates/<env>"` | SSM Parameter Store prefix the shared certificate sets live under |
+| `certificate_alert_days` | `21` | `mix deploy_ex.certificates.status` exits non-zero under this many days left |
+| `certificate_ssm_client` | `DeployEx.SharedCertificate.ExAwsSsm` | Module implementing `DeployEx.SharedCertificate.Ssm` (a seam for tests) |
 | `terraform_backend` | `:s3` | `:s3` or `:local` |
 | `terraform_default_args` | `[]` | Per-command default CLI args (see below) |
 | `iac_tool` | `"terraform"` | Tool name (use `"tofu"` for OpenTofu) |

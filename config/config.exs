@@ -17,3 +17,12 @@ if System.get_env("CI") in ["true", true] do
     user: "root",
     limit_users: ["root"]
 end
+
+# The certificate Mix tasks are run through ExUnit against an in-memory
+# stand-in for Parameter Store (test/support/shared_certificate/fake_ssm.exs).
+if config_env() === :test do
+  config :deploy_ex,
+    certificate_ssm_client: DeployEx.Test.FakeSsm,
+    certificate_ssm_prefix: "/example/certificates/test",
+    certificate_hosts: %{my_app: "app.example.test"}
+end

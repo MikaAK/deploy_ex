@@ -344,6 +344,57 @@ By default `qa.create` commits + pushes the rewrites to a QA branch, finds the m
 
 See [QA Nodes guide](guides/how-to/qa_nodes.md) for the full flow.
 
+## Shared Certificates (node side)
+
+One certificate per host name, issued elsewhere and read by every node, instead of one Let's Encrypt order per node. A project that never applies the `shared_certificate` role is unchanged: `save_ami` then runs one read-only look for the role's marker, finds nothing and changes nothing (the strip task reports `ok`, not `changed`), and `aws-instance` renders the same first-boot script unless `fetch_shared_certificate = true`. The only part behind a variable is the `prometheus_exporter` textfile flag (`shared_certificate_enabled: true` in group vars); it has no security weight, without it the expiry metric is written to a directory the exporter does not read.
+
+```elixir
+config :deploy_ex,
+  certificate_hosts: %{my_app: "app.example.com"},
+  certificate_ssm_prefix: "/deploy_ex/certificates/prod",  # default: /deploy_ex/certificates/<env>
+  certificate_alert_days: 21                                # default
+```
+
+The certificate lives in AWS SSM Parameter Store. A standard parameter holds at most 4,096 bytes and a full chain can be longer, so certificate and chain are separate parameters and the node joins them into `fullchain.pem`:
+
+- `<prefix>/<host>/current` - JSON `{"set_id": "<serial in hex>", "rollback": false}`, written last
+- `<prefix>/<host>/sets/<set_id>/cert`, `chain`, `privkey` (SecureString) and `not_after`
+
+A node reads `current` first, then exactly that set.
+
+| Task | What it does |
+|---|---|
+| `mix deploy_ex.certificates.status` | Per host: set id, notAfter, days left. Exits non-zero under `certificate_alert_days` or when a parameter is missing ("not set", never "0 days"). |
+| `mix deploy_ex.certificates.fetch --host <h> --to <dir>` | Writes `cert.pem`, `chain.pem`, `fullchain.pem` (0644) and `privkey.pem` (0600) after the checks below. For tests and by hand. |
+| `mix deploy_ex.certificates.rollback --host <h> [--force]` | Points `current` at the previous set with `"rollback": true`. Ignores an incomplete set (the leftover of a killed renewer run, which the next renewer run removes) with one line naming its id and missing parts; refuses when the chosen set is expired or a complete set's `not_after` cannot be read, and when `current` already is a rollback (a second rollback would undo the first) unless `--force`. |
+
+Before replacing anything a node checks that `cert` is exactly one certificate block and `chain` one or more, with nothing else in either part (a private key or any other block rejects the whole set), that the certificate's serial equals the `set_id`, the key matches the certificate, notAfter is in the future and not earlier than the installed certificate's (unless the pointer says `rollback`), and the chain validates the certificate against the system trust store. On any failure the old files stay, `ERROR: shared certificate not fetched: <reason>` is printed and logged, and the unit fails; nothing is restarted. The node also keeps the SSM Version of `current` it last applied in `/var/lib/deploy_ex/shared-certificate/<host>.version` and refuses a pointer with a lower Version; the same Version is "already up to date" only when the installed key, `fullchain.pem` and chain still verify, otherwise the set is installed again. If the parameter is deleted and created again, Versions start at 1 and every node refuses it until `rm /var/lib/deploy_ex/shared-certificate/<host>.version` is run on that node; the next fetch then applies whatever `current` says.
+
+The `shared_certificate` Ansible role installs `/usr/local/bin/fetch-shared-certificate.sh`, a oneshot `shared-certificate-fetch.service` and a daily `shared-certificate-fetch.timer` (`Persistent=false`), writes the files where apps already read them (`/etc/letsencrypt/live/<host>/`) with a root-only marker file `.deploy_ex_shared_certificate` beside them, writes `deploy_ex_certificate_not_after_seconds{host="<host>"}` for the node exporter's textfile collector, and, once a first fetch has worked, removes this host's certbot renewal file. certbot's own units (`cert-initial`, `cert-renewal.timer`, the packaged timers) are turned off only when no renewal file is left on the node, so a node that serves one shared host and one per-node host keeps renewing the other. Variables: `shared_certificate_host` (required), `shared_certificate_ssm_prefix`, `shared_certificate_region`, `shared_certificate_restart_units` (default the app's own unit).
+
+After a fetch that installs a NEW set (a different serial than the installed one), the script runs `systemctl try-restart` on `shared_certificate_restart_units`, after both files are renamed into place, so the app loads a matching pair. `try-restart` never starts a stopped unit; an empty list restarts nothing. Repeating the same set restarts nothing. The two renames (`fullchain.pem`, then `privkey.pem`) are not one atomic step: an app that re-reads the files in that millisecond and is not restarted could see a new chain with the old key; the restart is what closes this.
+
+`save_ami` decides what is a shared key by the disk alone, never by a variable: the fetch writes the marker `.deploy_ex_shared_certificate` in the host's directory BEFORE it renames any key file, at the first install and at every later fetch (a killed fetch can leave a marker without a new key, never a key without a marker), and keeps `<state>/<host>.version`; a host with either is shared. For every shared host `save_ami` moves the key files, that host's old certbot `archive/<host>/privkey*.pem`, and the stored pointer versions to a root-only directory on tmpfs before `create-image`, and back right after it, also when `create-image` fails; work or staging directories a dead fetch or install left (`.fetch.*`, `.stage-*`) are shredded and removed, not restored. This holds whether `shared_certificate_enabled` is unset, false or true, and whatever the host's certbot renewal file says. The paths follow `shared_certificate_live_dir` and `shared_certificate_state_dir`. A certbot-managed lineage without the marker or a version file is left in place: emptying it would make every new node ask Let's Encrypt for a certificate again. `shred -u` is best effort on a copy-on-write filesystem. Files written by a build older than the marker are found through their `.version` file; re-run the role (or one fetch) before the next image all the same.
+
+Run a production setup play for this role one node at a time (`serial: 1`, or a small batch behind the load balancer): the first install on a node restarts its app once, like every later new set, and a play over all nodes at once would restart them together.
+
+A host gets its marker at the START of its first shared fetch, even a fetch that then fails (the marker is written before anything is read or renamed, and the fetch stops loudly when it cannot write it). From then on that host's key is stripped from every image, even while certbot still serves it; the restore puts the files back on the node, so the node itself keeps renewing. To take the role off a host, remove `live/<host>/.deploy_ex_shared_certificate` and `<state>/<host>.version`, otherwise the host is stripped from every later image.
+
+Limits:
+- `shred -u` covers the live key copy and stale work or staging directories; earlier keys replaced by `mv -f`, and the fetch's own work files, sit in freed blocks, and a snapshot copies free blocks. Not measured on a real filesystem.
+- The two renames (`fullchain.pem`, `privkey.pem`) leave a window of about a millisecond in which an application that re-reads both files and is not restarted can see a new chain with the old key; the restart after a new set closes it for the units in `shared_certificate_restart_units`.
+- The first install on a node restarts its app, and so does every later new set: use `serial: 1` for the setup play. The nodes of one app restart within the timer's one-hour random delay, uncoordinated.
+- The Elixir fetch task overwrites a dead `.stage-*` directory's files before removing it; the node script does the same for `.fetch.*`.
+- The node script reads `not_after` only as a completeness check and takes the end date from the certificate.
+
+Set the `aws-instance` module's `fetch_shared_certificate = true` to run the fetch script once in the first-boot script, before the swap and before the certificate wait.
+
+### IAM
+
+- **Nodes** run `aws ssm get-parameter --with-decryption` only. Grant them `ssm:GetParameter` on `<prefix>/*` (the default prefix `/deploy_ex/certificates/<env>` is NOT inside a `/deploy_ex/<env>/*` grant, so add it), and `kms:Decrypt` on the key that encrypts the SecureString, through SSM only (a `kms:ViaService` condition naming the regional SSM service). Whether `kms:Decrypt` is needed for the default `alias/aws/ssm` key was not confirmed from AWS documentation, which says reading a SecureString needs it.
+- **Give nodes read only on the certificate prefix.** "A node only reads" is a property of the script, not of the permissions: an instance role that can write the prefix could replace the pointer and every set. Do not choose a prefix inside a tree whose `ssm:PutParameter` is granted to nodes.
+- `mix deploy_ex.certificates.status` and `.fetch` (an operator's machine) also call `ssm:GetParametersByPath`; `mix deploy_ex.certificates.rollback` additionally needs `ssm:PutParameter` on `<prefix>/<host>/current`. The nodes never call either.
+
 ## Configuration
 
 ```elixir

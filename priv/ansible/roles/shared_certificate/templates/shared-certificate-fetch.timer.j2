@@ -1,0 +1,11 @@
+[Unit]
+Description=Fetch the shared certificate for {{ shared_certificate_host }} daily
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=false
+Unit=shared-certificate-fetch.service
+
+[Install]
+WantedBy=timers.target

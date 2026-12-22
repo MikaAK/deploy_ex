@@ -1,0 +1,11 @@
+[Unit]
+Description=Fetch the shared certificate for {{ shared_certificate_host }}
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/fetch-shared-certificate.sh
+
+[Install]
+WantedBy=multi-user.target

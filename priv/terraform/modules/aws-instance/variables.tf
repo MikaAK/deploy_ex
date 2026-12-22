@@ -370,3 +370,10 @@ variable "wait_for_certificate" {
   default     = true
   nullable    = false
 }
+
+variable "fetch_shared_certificate" {
+  description = "Whether the first-boot script runs /usr/local/bin/fetch-shared-certificate.sh (installed by the shared_certificate Ansible role) once before the swap and before the certificate wait. Off by default: the rendered script is then identical to one without this option."
+  type        = bool
+  default     = false
+  nullable    = false
+}

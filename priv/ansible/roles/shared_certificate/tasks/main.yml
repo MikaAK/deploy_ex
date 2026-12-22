@@ -1,0 +1,125 @@
+---
+# The node side of one shared certificate per host name. The certificate parts
+# are read from SSM Parameter Store with the instance role's credentials; a
+# private key is never written into a file of this role or an image.
+- name: shared_certificate
+  block:
+    - name: Require the host name this node serves
+      fail:
+        msg: "shared_certificate_host is required when the shared_certificate role is used."
+      when: shared_certificate_host | length == 0
+
+    # `command -v` is a shell builtin: the command module has no shell and would
+    # look for a program of that name.
+    - name: Require the aws CLI (the awscli role installs it)
+      shell: |
+        command -v aws || { echo "the aws CLI is not installed: apply the awscli role first" >&2; exit 1; }
+      register: shared_certificate_aws_cli
+      changed_when: false
+
+    - name: Install the tools the fetch script needs
+      apt:
+        name:
+          - openssl
+          - python3
+        state: present
+        update_cache: true
+
+    - name: Create the directories
+      file:
+        path: "{{ item.path }}"
+        state: directory
+        mode: "{{ item.mode }}"
+        owner: root
+        group: root
+      loop:
+        - { path: "{{ shared_certificate_live_dir }}/{{ shared_certificate_host }}", mode: "0755" }
+        - { path: "{{ shared_certificate_state_dir }}", mode: "0700" }
+        - { path: "{{ shared_certificate_textfile_dir }}", mode: "0755" }
+
+    - name: Install the fetch script
+      template:
+        src: fetch-shared-certificate.sh.j2
+        dest: /usr/local/bin/fetch-shared-certificate.sh
+        mode: "0755"
+        owner: root
+        group: root
+
+    - name: Install the fetch service
+      template:
+        src: shared-certificate-fetch.service.j2
+        dest: /etc/systemd/system/shared-certificate-fetch.service
+        mode: "0644"
+      notify: reload systemd for shared certificate
+
+    - name: Install the daily fetch timer
+      template:
+        src: shared-certificate-fetch.timer.j2
+        dest: /etc/systemd/system/shared-certificate-fetch.timer
+        mode: "0644"
+      notify: reload systemd for shared certificate
+
+    - name: Apply pending systemd unit changes
+      meta: flush_handlers
+
+    - name: Enable the daily fetch timer
+      systemd:
+        name: shared-certificate-fetch.timer
+        enabled: true
+        state: started
+
+    - name: Enable the fetch service for a run at boot
+      systemd:
+        name: shared-certificate-fetch.service
+        enabled: true
+
+    # Certbot is only turned off after a fetch has worked, so a node never ends
+    # up with neither renewal path.
+    - name: Fetch the certificate once
+      command: /usr/local/bin/fetch-shared-certificate.sh
+      register: shared_certificate_first_fetch
+      failed_when: false
+      changed_when: "'shared certificate installed' in shared_certificate_first_fetch.stdout"
+
+    - name: Remove the renewal configuration so certbot never renews this host again
+      file:
+        path: "/etc/letsencrypt/renewal/{{ shared_certificate_host }}.conf"
+        state: absent
+      when: shared_certificate_first_fetch.rc == 0
+
+    # certbot's units renew every lineage on the node, not one host: they stay
+    # while any other host still has a renewal file.
+    - name: List the renewal configurations that are left
+      find:
+        paths: /etc/letsencrypt/renewal
+        patterns: "*.conf"
+      register: shared_certificate_remaining_renewals
+      when: shared_certificate_first_fetch.rc == 0
+
+    - name: Check which per-node certbot renewal units exist
+      command: systemctl is-enabled {{ item }}
+      loop:
+        - cert-initial.service
+        - cert-renewal.timer
+        - snap.certbot.renew.timer
+        - certbot.timer
+      register: shared_certificate_certbot_units
+      changed_when: false
+      failed_when: false
+      when:
+        - shared_certificate_first_fetch.rc == 0
+        - shared_certificate_remaining_renewals.matched == 0
+
+    - name: Disable per-node certbot renewal when no host is left for it
+      systemd:
+        name: "{{ item.item }}"
+        enabled: false
+        state: stopped
+      loop: "{{ shared_certificate_certbot_units.results | default([]) }}"
+      when: item.rc is defined and item.rc == 0
+
+    - name: Fail the play when the first fetch failed
+      fail:
+        msg: "{{ shared_certificate_first_fetch.stdout }} (certbot renewal was left as it was)"
+      when: shared_certificate_first_fetch.rc != 0
+  become: true

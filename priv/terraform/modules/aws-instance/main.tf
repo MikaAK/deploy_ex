@@ -195,6 +195,7 @@ resource "aws_instance" "ec2_instance" {
     github_repo       = var.github_repo
 
     wait_for_certificate = false
+    fetch_shared_certificate = var.fetch_shared_certificate
   })
 
   tags = merge({
@@ -518,6 +519,7 @@ resource "aws_launch_template" "ec2_lt" {
         github_repo       = var.github_repo
 
         wait_for_certificate = var.wait_for_certificate
+        fetch_shared_certificate = var.fetch_shared_certificate
       }
     )
   )
@@ -683,6 +685,7 @@ resource "aws_launch_template" "ec2_lt_templates" {
         github_repo       = var.github_repo
 
         wait_for_certificate = var.wait_for_certificate
+        fetch_shared_certificate = var.fetch_shared_certificate
       }
     )
   )

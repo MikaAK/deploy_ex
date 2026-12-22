@@ -1,0 +1,41 @@
+# Puts back what strip_certificates.yaml moved. Runs right after create-image
+# and again in always:, so it must do nothing when the stash is already gone.
+- name: Move the stashed certificate files back
+  shell: |
+    set -eu
+    stash="{{ save_ami_certificate_stash_dir }}"
+    live_root="{{ save_ami_certificate_live_dir }}"
+    state_dir="{{ save_ami_certificate_state_dir }}"
+    archive_root="$(dirname "$live_root")/archive"
+    [ -d "$stash" ] || exit 0
+    for dir in "$stash"/live/*/; do
+      [ -d "$dir" ] || continue
+      name=$(basename "$dir")
+      install -d -m 0755 "$live_root/$name"
+      for file in "$dir"*; do
+        mv -f "$file" "$live_root/$name/$(basename "$file")"
+      done
+    done
+    for dir in "$stash"/archive/*/; do
+      [ -d "$dir" ] || continue
+      name=$(basename "$dir")
+      mkdir -p "$archive_root/$name"
+      for file in "$dir"*; do
+        mv -f "$file" "$archive_root/$name/$(basename "$file")"
+      done
+    done
+    for file in "$stash"/state/*; do
+      [ -e "$file" ] || continue
+      install -d -m 0700 "$state_dir"
+      mv -f "$file" "$state_dir/$(basename "$file")"
+    done
+    rm -rf "$stash"
+  args:
+    executable: /bin/bash
+  changed_when: false
+
+- name: Start the shared certificate fetch timer again
+  systemd:
+    name: shared-certificate-fetch.timer
+    state: started
+  when: (save_ami_fetch_timer_check.rc | default(1)) == 0

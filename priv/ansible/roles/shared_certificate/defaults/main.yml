@@ -1,0 +1,29 @@
+# Host name whose certificate this node serves. Required.
+shared_certificate_host: ""
+
+# Where the renewer wrote the sets; matches DeployEx.Config.certificate_ssm_prefix/0.
+shared_certificate_ssm_prefix: "/deploy_ex/certificates/{{ env | default('prod') }}"
+
+# Region of the Parameter Store holding the sets.
+shared_certificate_region: "us-west-2"
+
+# The paths apps already read: <live_dir>/<host>/{cert,chain,fullchain,privkey}.pem
+shared_certificate_live_dir: /etc/letsencrypt/live
+
+# Root-only. Holds the Version of the pointer last applied, per host.
+shared_certificate_state_dir: /var/lib/deploy_ex/shared-certificate
+
+# Must be the directory the node exporter's textfile collector reads; the
+# prometheus_exporter role adds the flag for this directory.
+shared_certificate_textfile_dir: /var/lib/prometheus/node-exporter
+
+# Units that are try-restarted after a fetch installed a NEW set, so the app
+# loads the new pair only after both files are in place. try-restart never
+# starts a stopped unit. An empty list restarts nothing.
+shared_certificate_restart_units:
+  - "{{ app_name }}"
+
+# Only the prometheus_exporter role reads this (it adds the textfile collector
+# flag when true). save_ami does NOT: it strips every host that carries this
+# role's marker, whatever this is set to.
+shared_certificate_enabled: false

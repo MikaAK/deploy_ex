@@ -1,2 +1,10 @@
 app_name: ""
 env: ""
+
+# Root-only and on tmpfs (/run), so the stashed keys are in RAM and not in the
+# disk snapshot create-image takes.
+save_ami_certificate_stash_dir: /run/save-ami-certificate-stash
+
+# Where the shared_certificate role writes (its variables of the same meaning).
+save_ami_certificate_live_dir: "{{ shared_certificate_live_dir | default('/etc/letsencrypt/live') }}"
+save_ami_certificate_state_dir: "{{ shared_certificate_state_dir | default('/var/lib/deploy_ex/shared-certificate') }}"

@@ -1,0 +1,80 @@
+# An image must never contain a private key that the shared_certificate role
+# fetched. No variable decides this: the disk does. The fetch writes a marker
+# file in the directory of every host it serves, before any key file, and keeps
+# `<state>/<host>.version`; a host with either is shared. Every shared host is
+# moved to a root-only directory on tmpfs, together with the stored pointer
+# versions, that host's old certbot archive keys and any work or staging
+# directory a dead fetch left behind (those are removed, not restored), so a
+# node launched from the image starts fresh and fetches. The marker decides,
+# not the renewal file: a host whose renewal file is still there is stripped
+# too. A node that never ran the role has neither, so this only looks and
+# changes nothing (changed=false, nothing printed). Directories without either
+# are certbot's own or hand-made and are left alone: emptying a certbot lineage
+# makes every new node ask Let's Encrypt for a certificate again.
+- name: Check the shared certificate fetch timer
+  command: systemctl cat shared-certificate-fetch.timer
+  register: save_ami_fetch_timer_check
+  changed_when: false
+  failed_when: false
+
+# A fetch that fires during the image would write the key back.
+- name: Stop the shared certificate fetch while the image is taken
+  systemd:
+    name: "{{ item }}"
+    state: stopped
+  loop:
+    - shared-certificate-fetch.timer
+    - shared-certificate-fetch.service
+  when: save_ami_fetch_timer_check.rc == 0
+
+# The original is overwritten before it is removed, so its blocks do not carry
+# the key into the snapshot (best effort on a copy-on-write filesystem).
+- name: Move the shared certificate files out of the image
+  shell: |
+    set -eu
+    stash="{{ save_ami_certificate_stash_dir }}"
+    live_root="{{ save_ami_certificate_live_dir }}"
+    state_dir="{{ save_ami_certificate_state_dir }}"
+    archive_root="$(dirname "$live_root")/archive"
+    moved=no
+    shared_host() {
+      [ -e "$live_root/$1/.deploy_ex_shared_certificate" ] || [ -e "$state_dir/$1.version" ]
+    }
+    stash_file() {
+      install -d -m 0700 "$stash" "$2"
+      moved=yes
+      if [ -L "$1" ]; then
+        mv "$1" "$2/$3"
+      else
+        cp -p "$1" "$2/$3"
+        shred -u "$1"
+      fi
+    }
+    for dir in "$live_root"/*/; do
+      [ -d "$dir" ] || continue
+      name=$(basename "$dir")
+      shared_host "$name" || continue
+      for stale in "$dir".fetch.* "$dir".stage-*; do
+        { [ -d "$stale" ] && [ ! -L "$stale" ]; } || continue
+        moved=yes
+        find "$stale" -type f -exec shred -u {} +
+        rm -rf "$stale"
+      done
+      for file in cert.pem chain.pem fullchain.pem privkey.pem; do
+        { [ -e "$dir$file" ] || [ -L "$dir$file" ]; } || continue
+        stash_file "$dir$file" "$stash/live/$name" "$file"
+      done
+      for key in "$archive_root/$name"/privkey*.pem; do
+        [ -e "$key" ] || continue
+        stash_file "$key" "$stash/archive/$name" "$(basename "$key")"
+      done
+    done
+    for file in "$state_dir"/*.version; do
+      [ -e "$file" ] || continue
+      stash_file "$file" "$stash/state" "$(basename "$file")"
+    done
+    if [ "$moved" = yes ]; then echo "stripped shared certificate files"; fi
+  args:
+    executable: /bin/bash
+  register: save_ami_strip_result
+  changed_when: "'stripped' in save_ami_strip_result.stdout"
